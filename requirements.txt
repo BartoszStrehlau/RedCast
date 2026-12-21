@@ -6,32 +6,52 @@ RedCast is a Windows C# project, NOT Python. There is nothing to `pip install`
 with the C# compiler that ships with Windows, so there is no build step, no SDK,
 and no admin rights.
 
-RUNTIME (must be on the PC)
----------------------------
+RUNTIME (already on any Windows 10/11 PC)
+-----------------------------------------
 - Windows 10 or 11, 64-bit.
 - Windows PowerShell 5.1 (built in - the .bat launchers use it).
-- .NET Framework 4.x (built in on Win10/11 - provides the in-memory C# compiler
-  used by Add-Type, plus System.Windows.Forms / System.Drawing for RedCast Play).
+    https://learn.microsoft.com/powershell/scripting/windows-powershell/install/installing-windows-powershell
+- .NET Framework 4.x (built in - provides the in-memory C# compiler used by
+  Add-Type, plus System.Windows.Forms / System.Drawing for RedCast Play).
+  Only if it is missing or broken, get 4.8.1 from:
+    https://dotnet.microsoft.com/download/dotnet-framework/net481
 - No Python, no .NET SDK, no Visual Studio, no admin rights.
 
-BUNDLED DEPENDENCIES (already in bin\, nothing to download)
------------------------------------------------------------
-From scrcpy 5.0.1 (https://github.com/Genymobile/scrcpy), BSD-2 license:
+SCRCPY 5.0.1 (download once, copy into bin\)
+--------------------------------------------
+bin\ is not in the git repo (see .gitignore). Download the Windows 64-bit zip
+of scrcpy 5.0.1 (BSD-2 / Apache-2.0, https://github.com/Genymobile/scrcpy):
+    https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1
+    file: scrcpy-win64-v5.0.1.zip
+Use exactly 5.0.1: RedCast's real mouse/keyboard mode starts scrcpy's helper on
+the phone, and that helper only accepts a client naming the same version.
+
+Unpack it and copy these into a folder named bin next to the .bat files:
   bin\adb.exe                Android Debug Bridge
   bin\AdbWinApi.dll          adb support DLL
   bin\AdbWinUsbApi.dll       adb USB support DLL
   bin\scrcpy.exe             scrcpy (RedCast Play launches games through it)
-  bin\scrcpy-server          scrcpy device server
-  bin\scrcpy-server-redcast  patched server used by RedCast
+  bin\scrcpy-server          scrcpy's phone-side helper
   bin\SDL3.dll               SDL3 (window + rendering + audio)
-  bin\avcodec-63.dll         FFmpeg - H.264 decode
-  bin\avformat-63.dll        FFmpeg
-  bin\avutil-61.dll          FFmpeg
-  bin\swresample-7.dll       FFmpeg - audio resample
+  bin\avcodec-*.dll          FFmpeg - H.264 decode
+  bin\avformat-*.dll         FFmpeg
+  bin\avutil-*.dll           FFmpeg
+  bin\swresample-*.dll       FFmpeg - audio resample
   bin\libusb-1.0.dll         USB
-  Keep the whole bin\ folder together: the DLL version numbers must match what
-  RedCast.cs expects. If you ever swap in a newer scrcpy, re-copy the matching
-  avcodec/avformat/avutil/swresample/SDL3 DLLs with it.
+(Or skip bin\ and set the environment variable SCRCPY_DIR to the unpacked
+scrcpy folder.)
+
+adb already comes in the scrcpy zip. A newer adb, if you ever need one, is in
+Google's platform-tools:
+    https://developer.android.com/tools/releases/platform-tools
+
+OPTIONAL: bin\scrcpy-server-redcast (RedCast Play only)
+-------------------------------------------------------
+A custom phone-side server built for RedCast Play. It is NOT part of scrcpy and
+is not published yet. Without it RedCast Play still works; only the
+"RedCast server" options (fan while locked, phone controllers, shoulder
+triggers as gamepad buttons, performance mode) and the clip-on cooler panel are
+greyed out ("not installed").
 
 PROJECT FILES
 -------------
@@ -46,7 +66,8 @@ PHONE
 - RedMagic / nubia phone with the nubia cast app (cn.nubia.touping).
   Built against cast app 16.2.17 on a RedMagic 11 Pro (NX809J, Android 16,
   RedMagic OS 11.5). Other models untested.
-- USB debugging on, phone plugged in by cable.
+- USB debugging on, phone plugged in by cable. How to turn it on:
+    https://developer.android.com/studio/debug/dev-options
 - Do NOT run SmartCast Studio at the same time.
 
 RUN IT
@@ -55,8 +76,8 @@ RUN IT
 2. Phone: USB debugging on, cable in.
 3. Double-click RedCast.bat (viewer) or RedCastPlay.bat (cooling panel).
 
-WORK-PC / "MARK OF THE WEB" NOTE
---------------------------------
+"MARK OF THE WEB" NOTE
+----------------------
 Files that arrive inside a downloaded zip are tagged "from the internet", which
 can make Windows block the .bat, the DLLs or adb.exe. If it refuses to start,
 unblock the whole folder (no admin needed): open PowerShell, cd into the RedCast

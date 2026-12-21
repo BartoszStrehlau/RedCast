@@ -21,14 +21,18 @@ of their owners; they are named here only to say which phones this works with.
 
 ## Setup
 
-1. Download the Windows 64-bit release of scrcpy and unpack it.
+1. Download the Windows 64-bit release of scrcpy **5.0.1**
+   ([release page](https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1),
+   direct: [scrcpy-win64-v5.0.1.zip](https://github.com/Genymobile/scrcpy/releases/download/v5.0.1/scrcpy-win64-v5.0.1.zip))
+   and unpack it. Use exactly 5.0.1: the real mouse and keyboard mode only works with the scrcpy version it names.
+   Everything else is built into Windows 10/11; see [requirements.txt](requirements.txt) for the full list.
 2. Give the viewer scrcpy's files in one of these ways:
    - copy `RedCast.bat` and `RedCast.cs` into the scrcpy folder, or
    - set the environment variable `SCRCPY_DIR` to the scrcpy folder, or
    - make a folder `bin` next to the bat and copy these from scrcpy into it:
      `adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `avcodec-*.dll`, `avformat-*.dll`, `avutil-*.dll`,
      `swresample-*.dll`, `libusb-1.0.dll`, `SDL3.dll`, `scrcpy-server`, `scrcpy.exe`.
-3. On the phone: enable USB debugging and plug in the cable.
+3. On the phone: enable USB debugging ([how](https://developer.android.com/studio/debug/dev-options)) and plug in the cable.
 4. Double-click `RedCast.bat`. Close the window to stop.
 
 Do not run SmartCast Studio at the same time.
