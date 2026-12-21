@@ -1,10 +1,10 @@
 RedCast / RedCast Play - requirements
 =====================================
 
-RedCast is a Windows C# project, NOT Python. There is nothing to `pip install`
-- this file just lists what the PC needs. The project compiles itself in memory
-with the C# compiler that ships with Windows, so there is no build step, no SDK,
-and no admin rights.
+RedCast is a C# project, NOT Python. There is nothing to `pip install`
+- this file just lists what the PC needs. On Windows the project compiles itself
+in memory with the C# compiler that ships with Windows, so there is no build
+step, no SDK, and no admin rights. For Linux see the LINUX section at the end.
 
 RUNTIME (already on any Windows 10/11 PC)
 -----------------------------------------
@@ -85,3 +85,61 @@ folder, and run:
     Get-ChildItem -Recurse | Unblock-File
 Corporate antivirus or app-control (SmartScreen, AppLocker, WDAC) may still
 quarantine adb.exe or scrcpy.exe - that is a policy on the PC, not a RedCast bug.
+
+LINUX
+-----
+The Linux version (source in linux/, launchers RedCast.sh and RedCastPlay.sh)
+is built with the .NET SDK on its first run. Built on Bazzite (Fedora 45, KDE
+Plasma on Wayland); the package names below are Fedora's.
+
+- 64-bit Linux with a desktop (Wayland or X11).
+- .NET 10 SDK (builds and runs both programs)          Fedora: dotnet-sdk-10.0
+    https://dotnet.microsoft.com/download/dotnet/10.0
+    Without admin rights: Microsoft's dotnet-install script puts it in ~/.dotnet
+    (the launchers look there too):
+    https://learn.microsoft.com/dotnet/core/tools/dotnet-install-script
+- SDL3 (libSDL3.so.0) - viewer window, drawing, sound  Fedora: SDL3
+    https://github.com/libsdl-org/SDL/releases
+- FFmpeg 9 libraries - viewer H.264 decode             Fedora: libavcodec-free, libavutil-free
+    The viewer loads exactly libavcodec.so.63 and libavutil.so.61 (FFmpeg 9).
+    Other FFmpeg versions are untested and will not load without a code change.
+    https://ffmpeg.org/download.html
+- kdialog - the viewer's menu and questions            Fedora: kdialog
+    https://apps.kde.org/kdialog/
+    Without it the viewer still runs, with keyboard shortcuts only.
+- adb                                                  Fedora: android-tools
+    It also comes inside the scrcpy release below, or from Google's platform-tools:
+    https://developer.android.com/tools/releases/platform-tools
+- RedCast Play only: the Avalonia UI library, downloaded from nuget.org by the
+  first build (needs internet once).
+    https://avaloniaui.net
+
+SCRCPY 5.0.1 ON LINUX (download once, copy into bin/)
+    https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1
+    file: scrcpy-linux-x86_64-v5.0.1.tar.gz
+Unpack it and copy these into a folder named bin next to the .sh files:
+  bin/scrcpy                 scrcpy (RedCast Play launches games through it)
+  bin/scrcpy-server          scrcpy's phone-side helper (must be in bin/)
+  bin/adb                    Android Debug Bridge (or use the one on PATH)
+  bin/scrcpy.png             scrcpy's window icon
+  bin/disconnected.png       scrcpy's "disconnected" picture
+Optional, as on Windows: bin/scrcpy-server-redcast (RedCast Play only).
+
+Only if held keys reach the game as short taps (KDE Plasma, see README.md):
+linux/scrcpy-keyfix/build-scrcpy.sh builds scrcpy 5.0.1 with a small patch into
+bin/. It needs git, gcc, meson, ninja, pkg-config and the development packages
+of SDL3, FFmpeg, libusb and libdrm:
+  Fedora: git gcc meson ninja-build pkgconf-pkg-config SDL3-devel
+          ffmpeg-free-devel libusb1-devel libdrm-devel
+
+LINUX PROJECT FILES
+  RedCast.sh                      launcher for the viewer
+  RedCastPlay.sh                  launcher for the control panel
+  linux/RedCast/                  viewer source (RedCast.cs) and project file
+  linux/RedCastPlay/              control-panel source and project file
+  linux/scrcpy-keyfix/            keyfix.patch and build-scrcpy.sh for scrcpy
+
+RUN IT ON LINUX
+1. Phone: USB debugging on, cable in.
+2. ./RedCast.sh (viewer) or ./RedCastPlay.sh (control panel).
+   ./RedCast.sh --self-test checks the PC without a phone.

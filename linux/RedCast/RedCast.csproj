@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- RedCast for Linux: the same viewer as the Windows RedCast.cs, built once with the .NET SDK into a normal program. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>RedCast</AssemblyName>
+    <RootNamespace>RedCast</RootNamespace>
+    <StartupObject>RedCast.Program</StartupObject>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- The per-frame work runs on dedicated threads; a workstation GC without background passes keeps pauses short. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+    <NoWarn>$(NoWarn);SYSLIB1054;CA2101</NoWarn>
+  </PropertyGroup>
+
+  <!-- scrcpy's server (scrcpy-server from the scrcpy 5.0.1 release) is not part of this project: it belongs in the
+       repo's bin/ folder, and RedCast.sh starts the program with that folder as its dir. -->
+
+</Project>

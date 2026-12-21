@@ -1,0 +1,1250 @@
+// RedCast Play (Linux) - the panel window. A port of PlayForm from the Windows RedCastPlay.cs: same controls, same
+// worker thread, same adb and scrcpy steps and the same order of Start / Stop / restore. Only the window toolkit changed
+// (Windows Forms -> Avalonia) and the few Windows calls (close scrcpy's window, find other cast programs).
+// All adb calls go through Adb(), all scrcpy starts through LaunchScrcpy().
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Threading;
+
+namespace RedCastPlay
+{
+    public class PlayWindow : Window
+    {
+        [DllImport("libc", SetLastError = true)] static extern int kill(int pid, int sig);
+        const int SIGTERM = 15;
+
+        readonly string dir, adbPath, scrcpyPath, settingsPath, restorePath, serverPath, stockServerPath;
+        readonly object adbLock = new object();
+        readonly object procLock = new object();
+        readonly BlockingCollection<Action> work = new BlockingCollection<Action>();
+        volatile Process scrcpy;            // the one scrcpy this panel started, or null
+        string[] remembered;                // originals of the cooling keys Start changed, null = not changed (worker thread only)
+        string[] startValues;               // phone values read at the last Start (worker thread only)
+        bool confOnPhone;                   // redcast.conf may exist on the phone and must be removed (worker thread only)
+        volatile bool closing, statusPending, srvStatusPending, keepGameRun, windowGone;
+        volatile bool picking;              // the panel's own "scrcpy --list-apps" is running or queued: counts as panel-owned scrcpy
+        bool closeReady, starting, updatingUi, coolingRead, coolingFailed, askingClose;
+        List<AppEntry> appCache;            // last fetched user apps (UI thread only)
+        DateTime appCacheTime = DateTime.MinValue;
+        readonly List<string> logLines = new List<string>();
+
+        TextBox txtApp, txtExtra, logBox;
+        Button btnStart, btnStop, btnPick;
+        ComboBox cmbRes, cmbPump;
+        CheckBox chkVsync, chkMouse, chkKeyboard, chkFull, chkPad, chkScreenOff, chkKeep, chkFan, chkFanMax, chkLiquid, chkAuto, chkStatus, chkFanLocked, chkPhonePads, chkBypass, chkVpad;
+        ComboBox cmbTrigLeft, cmbTrigRight;
+        TextBlock lblTrigLeft, lblTrigRight;
+        Button btnSrvStatus;
+        CheckBox chkPerf;
+        ComboBox cmbPerfMode;
+        NumericUpDown numFps, numBitrate;
+        Border grpDisplay, grpCool, grpServer, grpCooler;
+        CheckBox chkCooler, chkCoolerPower;
+        RadioButton radCoolerSmart, radCoolerFixed;
+        NumericUpDown numCoolerLevel;
+        bool coolerTicked;                  // last seen state of chkCooler (UI thread only)
+        TextBlock lblStatus, lblPump, lblNote;
+        DispatcherTimer statusTimer;
+        readonly List<PosixSignalRegistration> signals = new List<PosixSignalRegistration>();
+
+        const string NotAvailable = "not available on this phone";
+        const string CouldNotRead = "could not read the phone (check the USB connection; it is read again on Start)";
+        const string NotReadYet = "phone not read yet (connect it; it is read again on Start)";
+
+        public PlayWindow(string dir, string adbPath, string scrcpyPath, List<string> unknownArgs)
+        {
+            this.dir = dir;
+            this.adbPath = adbPath;
+            this.scrcpyPath = scrcpyPath;
+            string settingsDir = SettingsDir();
+            settingsPath = Path.Combine(settingsDir, "settings.txt");
+            restorePath = Path.Combine(settingsDir, "restore.txt");
+            serverPath = Path.Combine(dir, "scrcpy-server-redcast");
+            // scrcpy's own server, next to the real scrcpy program (the one in PATH is usually a link to it).
+            string realScrcpy = scrcpyPath;
+            try { FileSystemInfo t = File.ResolveLinkTarget(scrcpyPath, true); if (t != null) realScrcpy = t.FullName; } catch { }
+            stockServerPath = Path.Combine(Path.GetDirectoryName(realScrcpy) ?? "", "scrcpy-server");
+            BuildUi();
+            PlayOptions o = new PlayOptions();
+            try { if (File.Exists(settingsPath)) o = Logic.TextToOptions(File.ReadAllText(settingsPath)); }
+            catch (Exception ex) { Log("could not read " + settingsPath + ": " + ex.Message); }
+            ShowOptions(o);
+            ApplyCooling(new string[] { "", "", "", "", "" }, false);
+            foreach (string a in unknownArgs) Log("ignored argument: " + a);
+            try
+            {
+                if (File.Exists(restorePath))
+                {
+                    remembered = Logic.TextToRestore(File.ReadAllText(restorePath));
+                    if (remembered != null) Log("found cooling values from an unfinished session, restoring");
+                    else File.Delete(restorePath);
+                }
+            }
+            catch (Exception ex) { Log("could not read " + restorePath + ": " + ex.Message); }
+
+            Thread worker = new Thread(WorkerLoop);
+            worker.IsBackground = true; worker.Name = "adb worker";
+            worker.Start();
+
+            Opened += delegate
+            {
+                Log("scrcpy: " + scrcpyPath);
+                Log("adb: " + adbPath);
+                work.Add(delegate
+                {
+                    bool scrcpyUp = ProcessRunning("scrcpy");   // detect only, never touched
+                    if (remembered != null)
+                    {
+                        if (scrcpyUp) Log("a scrcpy is still running: cooling restore postponed");
+                        else RestoreCooling();
+                    }
+                    string st = FirstLine(Adb("get-state"));
+                    if (st == "device")
+                    {
+                        // Leftover server config from an earlier session (crash): remove it once when no scrcpy is using it.
+                        if (!scrcpyUp && ServerInstalled())
+                        {
+                            string rm = Adb(Logic.ConfRemoveCommand).Trim();
+                            if (rm.Length > 0) Log("server options file NOT removed (adb: " + FirstLine(rm) + ")");
+                        }
+                        bool bad;
+                        string[] v = ReadCooling(out bad);
+                        UI(delegate { ApplyCooling(v, true, bad); });
+                        if (!bad) Log("phone found, cooling settings read");
+                    }
+                    else Log("no phone ready (adb: " + st + "); cooling controls stay off until a game starts");
+                });
+            };
+            Closing += OnWindowClosing;
+            Closed += delegate { windowGone = true; };
+
+            // Closing the terminal or logging out: close the panel the normal way (Stop, restore cooling), no questions.
+            foreach (PosixSignal sig in new PosixSignal[] { PosixSignal.SIGINT, PosixSignal.SIGTERM, PosixSignal.SIGHUP })
+            {
+                signals.Add(PosixSignalRegistration.Create(sig, delegate(PosixSignalContext ctx)
+                {
+                    ctx.Cancel = true;
+                    keepGameRun = true;   // no "Stop closes the game?" question: nobody is there to answer it
+                    UI(delegate { Close(); });
+                }));
+            }
+        }
+
+        // ---------------- UI ----------------
+        void BuildUi()
+        {
+            Title = "RedCast Play";
+            Width = 470;
+            SizeToContent = SizeToContent.Height;
+            CanResize = false;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+
+            StackPanel root = new StackPanel { Margin = new Thickness(10), Spacing = 8 };
+
+            StackPanel game;
+            Border grpGame = Group(root, "Game", out game);
+            game.Children.Add(Lbl("App name (start of the name is enough)"));
+            txtApp = new TextBox { Width = 190 };
+            btnPick = new Button { Content = "Pick..." };
+            Tip(btnPick, "Choose the game from the apps installed on the phone.");
+            btnPick.Click += delegate { OnPick(); };
+            btnStart = new Button { Content = "Start", MinWidth = 70, HorizontalContentAlignment = HorizontalAlignment.Center };
+            btnStop = new Button { Content = "Stop", MinWidth = 70, HorizontalContentAlignment = HorizontalAlignment.Center, IsEnabled = false };
+            btnStart.Click += delegate { OnStart(); };
+            btnStop.Click += delegate { OnStop(); };
+            game.Children.Add(Row(txtApp, btnPick, btnStart, btnStop));
+
+            StackPanel display;
+            grpDisplay = Group(root, "Display", out display);
+            cmbRes = Combo(Logic.Resolutions, 120);
+            chkFull = Chk("Fullscreen");
+            display.Children.Add(Row(Lbl("Resolution"), cmbRes, chkFull));
+            chkPad = Chk("PC gamepad (DualSense, Xbox...)");
+            chkScreenOff = Chk("Phone screen off while playing");
+            chkKeep = Chk("Keep the game open on the phone after Stop");
+            Tip(chkKeep, "Off: scrcpy closes the game when the stream stops.");
+            chkMouse = Chk("Lock the mouse to the game window (Left Alt releases it)");
+            Tip(chkMouse, "The game gets a real mouse, like RedCast v1. Click into the game window to grab the mouse; press Left Alt to let go.");
+            chkKeyboard = Chk("Real keyboard for the game (key presses can't land on the phone)");
+            Tip(chkKeyboard, "The game gets its own virtual keyboard tied to the game screen. Off: scrcpy types like the system, and if the phone's own screen grabs focus, keys can land there.");
+            chkVsync = Chk("Sync the picture to the monitor (no tearing, adds up to one frame of delay)");
+            Tip(chkVsync, "Off: lowest delay, but a horizontal tear line can appear while the picture moves.");
+            foreach (Control c in new Control[] { chkPad, chkScreenOff, chkKeep, chkMouse, chkKeyboard, chkVsync }) display.Children.Add(c);
+            numFps = Num(0, 240);
+            Tip(numFps, "0 = no limit");
+            numBitrate = Num(1, 200);
+            display.Children.Add(Row(Lbl("Max fps"), numFps, Lbl("Bitrate Mbit/s"), numBitrate));
+            txtExtra = new TextBox { Width = 270 };
+            display.Children.Add(Row(Lbl("Extra scrcpy options"), txtExtra));
+
+            StackPanel cool;
+            grpCool = Group(root, "Cooling", out cool);
+            chkFan = Chk("Fan");
+            chkFanMax = Chk("Fan at maximum");
+            cool.Children.Add(Row(chkFan, chkFanMax));
+            chkLiquid = Chk("Liquid cooling");
+            lblPump = Lbl("Pump speed");
+            cmbPump = Combo(Logic.PumpSpeeds, 100);
+            cool.Children.Add(Row(chkLiquid, lblPump, cmbPump));
+            chkAuto = Chk("Cooling on while a game runs, restore after");
+            chkBypass = Chk("Charge bypass (power the phone directly, battery rests)");
+            Tip(chkBypass, "Works only while a charger is connected and the battery is above 20 %.");
+            cool.Children.Add(chkAuto);
+            cool.Children.Add(chkBypass);
+            chkBypass.IsCheckedChanged += delegate
+            {
+                if (updatingUi) return;
+                try
+                {
+                    SaveSettings();     // saved preference, applied at Start; also written to the phone right away
+                    bool on = chkBypass.IsChecked == true;
+                    work.Add(delegate { ToggleBypass(on); });
+                }
+                catch (Exception ex) { Log("charge bypass: " + ex.Message); }
+            };
+            chkFan.IsCheckedChanged += delegate { if (!updatingUi) { bool on = chkFan.IsChecked == true; work.Add(delegate { Put(0, on ? "1" : "0", "fan " + (on ? "on" : "off")); }); } };
+            chkFanMax.IsCheckedChanged += delegate
+            {
+                if (updatingUi) return;
+                SaveSettings();     // always a saved preference; the phone is only written while a game from this panel runs
+                if (!IsRunning() && !starting) return;   // while starting the item is queued behind StartSequence and re-checks
+                bool on = chkFanMax.IsChecked == true;
+                work.Add(delegate { FanModeDuringGame(on); });
+            };
+            chkLiquid.IsCheckedChanged += delegate { if (!updatingUi) { bool on = chkLiquid.IsChecked == true; work.Add(delegate { Put(2, on ? "1" : "0", "liquid cooling " + (on ? "on" : "off")); }); } };
+            cmbPump.SelectionChanged += delegate
+            {
+                if (updatingUi || cmbPump.SelectedIndex < 0) return;
+                string sp = (string)cmbPump.SelectedItem;
+                work.Add(delegate { Put(3, sp, "pump speed " + sp); });
+            };
+
+            // RedCast server options. These stay enabled while a game runs (grpDisplay is the one that locks).
+            StackPanel server;
+            grpServer = Group(root, "RedCast server", out server);
+            chkFanLocked = Chk("Keep the fan running while the phone is locked");
+            chkPhonePads = Chk("Controllers connected to the phone play the game");
+            chkVpad = Chk("Shoulder triggers act as gamepad buttons");
+            Tip(chkVpad, "Creates a gamepad on the game screen. The triggers only react while a game session runs.");
+            lblTrigLeft = Lbl("Left");
+            cmbTrigLeft = Combo(Logic.Triggers, 95);
+            lblTrigRight = Lbl("Right");
+            cmbTrigRight = Combo(Logic.Triggers, 95);
+            btnSrvStatus = new Button { Content = "Server status" };
+            chkPerf = Chk("Performance mode for the game");
+            Tip(chkPerf, "Makes the phone treat the game on the game screen like a cast game, so its performance mode applies. A RedMagic cast that is already running is left alone.");
+            cmbPerfMode = Combo(new string[] { "Game's own setting", "Eco", "Balance", "Rise", "Diablo (not supported yet)" }, 190);   // same order as Logic.PerfModes; the server treats diablo as "game" for now
+            TextBlock lblNoServer = Lbl("Needs scrcpy-server-redcast next to RedCast Play (not installed)");
+            lblNoServer.Foreground = Brushes.Gray;
+            server.Children.Add(lblNoServer);
+            server.Children.Add(chkFanLocked);
+            server.Children.Add(chkPhonePads);
+            server.Children.Add(chkVpad);
+            StackPanel trigRow = Row(lblTrigLeft, cmbTrigLeft, lblTrigRight, cmbTrigRight, btnSrvStatus);
+            trigRow.Margin = new Thickness(18, 0, 0, 0);
+            server.Children.Add(trigRow);
+            server.Children.Add(Row(chkPerf, cmbPerfMode));
+            bool serverThere = ServerInstalled();
+            foreach (Control c in new Control[] { chkFanLocked, chkPhonePads, btnSrvStatus, chkVpad, cmbTrigLeft, cmbTrigRight, lblTrigLeft, lblTrigRight, chkPerf, cmbPerfMode })
+                c.IsVisible = serverThere;
+            lblNoServer.IsVisible = !serverThere;
+            grpServer.IsEnabled = serverThere;
+            EventHandler<EventArgs> serverChanged = delegate
+            {
+                if (updatingUi) return;
+                try
+                {
+                    UpdateTrigEnabled();
+                    UpdatePerfEnabled();
+                    SaveSettings();     // always a saved preference; the phone is only written while a game from this panel runs
+                    UpdateNote();
+                    if (!IsRunning() && !starting) return;   // while starting the item is queued behind StartSequence and re-checks
+                    PlayOptions so = ReadOptions();
+                    work.Add(delegate { if (IsRunning()) WriteServerConf(so); });
+                }
+                catch (Exception ex) { Log("server options: " + ex.Message); }
+            };
+            chkFanLocked.IsCheckedChanged += delegate(object s, Avalonia.Interactivity.RoutedEventArgs e) { serverChanged(s, e); };
+            chkPhonePads.IsCheckedChanged += delegate(object s, Avalonia.Interactivity.RoutedEventArgs e) { serverChanged(s, e); };
+            chkVpad.IsCheckedChanged += delegate(object s, Avalonia.Interactivity.RoutedEventArgs e) { serverChanged(s, e); };
+            cmbTrigLeft.SelectionChanged += delegate(object s, SelectionChangedEventArgs e) { serverChanged(s, e); };
+            cmbTrigRight.SelectionChanged += delegate(object s, SelectionChangedEventArgs e) { serverChanged(s, e); };
+            chkPerf.IsCheckedChanged += delegate(object s, Avalonia.Interactivity.RoutedEventArgs e) { serverChanged(s, e); };
+            cmbPerfMode.SelectionChanged += delegate(object s, SelectionChangedEventArgs e) { serverChanged(s, e); };
+            btnSrvStatus.Click += delegate
+            {
+                if (srvStatusPending || closing) return;
+                srvStatusPending = true;
+                work.Add(delegate
+                {
+                    try { ReadServerStatus(); }
+                    finally { srvStatusPending = false; }
+                });
+            };
+
+            // Clip-on cooler options: same enable/hide rules as the RedCast server group (it needs the same server file).
+            StackPanel cooler;
+            grpCooler = Group(root, "Clip-on cooler", out cooler);
+            chkCooler = Chk("Control the clip-on cooler");
+            chkCoolerPower = Chk("Cooler on");
+            radCoolerSmart = new RadioButton { Content = "Smart (follows phone temperature)", GroupName = "coolerMode" };
+            radCoolerFixed = new RadioButton { Content = "Fixed level", GroupName = "coolerMode" };
+            numCoolerLevel = Num(0, Logic.CoolerMaxLevel);
+            numCoolerLevel.Value = Logic.CoolerMaxLevel;
+            TextBlock lblCoolerNote = new TextBlock
+            {
+                Text = "Pair and connect the cooler in its own app first. After a phone restart, open any game on the phone screen once.",
+                TextWrapping = TextWrapping.Wrap, Foreground = Brushes.Gray, FontSize = 11
+            };
+            TextBlock lblNoCooler = Lbl("Needs scrcpy-server-redcast next to RedCast Play (not installed)");
+            lblNoCooler.Foreground = Brushes.Gray;
+            cooler.Children.Add(lblNoCooler);
+            cooler.Children.Add(Row(chkCooler, chkCoolerPower));
+            cooler.Children.Add(radCoolerSmart);
+            cooler.Children.Add(Row(radCoolerFixed, numCoolerLevel));
+            cooler.Children.Add(lblCoolerNote);
+            foreach (Control c in new Control[] { chkCooler, chkCoolerPower, radCoolerSmart, radCoolerFixed, numCoolerLevel, lblCoolerNote })
+                c.IsVisible = serverThere;
+            lblNoCooler.IsVisible = !serverThere;
+            grpCooler.IsEnabled = serverThere;
+            radCoolerSmart.IsChecked = true;
+            UpdateCoolerEnabled();
+            EventHandler<EventArgs> coolerChanged = delegate(object sender, EventArgs ev)
+            {
+                if (updatingUi) return;
+                try
+                {
+                    RadioButton rb = sender as RadioButton;
+                    if (rb != null && rb.IsChecked != true) return;      // a radio pair fires twice: react to the one that became checked
+                    UpdateCoolerEnabled();
+                    SaveSettings();
+                    bool justTicked = chkCooler.IsChecked == true && !coolerTicked;
+                    coolerTicked = chkCooler.IsChecked == true;
+                    if (!IsRunning() && !starting) return;      // while starting the item is queued behind StartSequence and re-checks
+                    PlayOptions co = ReadOptions();
+                    work.Add(delegate
+                    {
+                        if (!IsRunning()) return;
+                        if (justTicked) StartCoolerService();
+                        WriteServerConf(co);
+                    });
+                }
+                catch (Exception ex) { Log("cooler options: " + ex.Message); }
+            };
+            chkCooler.IsCheckedChanged += delegate(object s, Avalonia.Interactivity.RoutedEventArgs e) { coolerChanged(s, e); };
+            chkCoolerPower.IsCheckedChanged += delegate(object s, Avalonia.Interactivity.RoutedEventArgs e) { coolerChanged(s, e); };
+            radCoolerSmart.IsCheckedChanged += delegate(object s, Avalonia.Interactivity.RoutedEventArgs e) { coolerChanged(s, e); };
+            radCoolerFixed.IsCheckedChanged += delegate(object s, Avalonia.Interactivity.RoutedEventArgs e) { coolerChanged(s, e); };
+            numCoolerLevel.ValueChanged += delegate(object s, NumericUpDownValueChangedEventArgs e) { coolerChanged(s, e); };
+
+            lblNote = new TextBlock { Text = "Note: the phone's fan stops while the phone is locked.", Foreground = Brushes.Gray, FontSize = 11, Margin = new Thickness(4, 0, 0, 0) };
+            root.Children.Add(lblNote);
+
+            chkStatus = Chk("Show phone status");
+            lblStatus = new TextBlock { Text = "Phone status: off", Margin = new Thickness(4, 0, 0, 0) };
+            root.Children.Add(chkStatus);
+            root.Children.Add(lblStatus);
+            statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            statusTimer.Tick += delegate { PollStatus(); };
+            chkStatus.IsCheckedChanged += delegate
+            {
+                if (chkStatus.IsChecked == true) { lblStatus.Text = "Phone status: reading..."; statusTimer.Start(); PollStatus(); }
+                else { statusTimer.Stop(); lblStatus.Text = "Phone status: off"; }
+            };
+
+            logBox = new TextBox
+            {
+                IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Height = 170,
+                FontFamily = new FontFamily("monospace"), FontSize = 11
+            };
+            ScrollViewer.SetVerticalScrollBarVisibility(logBox, Avalonia.Controls.Primitives.ScrollBarVisibility.Auto);
+            root.Children.Add(logBox);
+
+            Content = new ScrollViewer { Content = root, MaxHeight = 1040 };
+        }
+
+        bool ServerInstalled()
+        {
+            try { return File.Exists(serverPath); } catch { return false; }
+        }
+
+        // The two trigger lists are usable only while the trigger checkbox is ticked.
+        void UpdateTrigEnabled()
+        {
+            bool on = chkVpad.IsChecked == true;
+            cmbTrigLeft.IsEnabled = on; cmbTrigRight.IsEnabled = on;
+            lblTrigLeft.IsEnabled = on; lblTrigRight.IsEnabled = on;
+            lblTrigLeft.Opacity = on ? 1 : 0.5; lblTrigRight.Opacity = on ? 1 : 0.5;
+        }
+
+        // The performance-mode list is usable only while its checkbox is ticked.
+        void UpdatePerfEnabled()
+        {
+            cmbPerfMode.IsEnabled = chkPerf.IsChecked == true;
+        }
+
+        // The other cooler controls work only while cooler control is ticked; the level box only in fixed mode.
+        void UpdateCoolerEnabled()
+        {
+            bool on = chkCooler.IsChecked == true;
+            chkCoolerPower.IsEnabled = on;
+            radCoolerSmart.IsEnabled = on;
+            radCoolerFixed.IsEnabled = on;
+            numCoolerLevel.IsEnabled = on && radCoolerFixed.IsChecked == true;
+        }
+
+        // The fan note is shown only when the fan will stop on lock: no RedCast server, or "keep the fan running" unticked.
+        void UpdateNote()
+        {
+            lblNote.IsVisible = !ServerInstalled() || chkFanLocked.IsChecked != true;
+        }
+
+        static string SettingsDir()
+        {
+            // ~/.config/RedCastPlay (Windows: %AppData%\RedCastPlay)
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RedCastPlay");
+        }
+
+        // ---- small builders (Windows Forms placed controls by pixel; here they flow in rows) ----
+        static Border Group(StackPanel root, string text, out StackPanel body)
+        {
+            body = new StackPanel { Spacing = 4 };
+            StackPanel inner = new StackPanel { Spacing = 6 };
+            inner.Children.Add(new TextBlock { Text = text, FontWeight = FontWeight.SemiBold });
+            inner.Children.Add(body);
+            Border b = new Border
+            {
+                BorderThickness = new Thickness(1), BorderBrush = new SolidColorBrush(Color.FromArgb(70, 128, 128, 128)),
+                CornerRadius = new CornerRadius(6), Padding = new Thickness(10, 6, 10, 8), Child = inner
+            };
+            root.Children.Add(b);
+            return b;
+        }
+        static StackPanel Row(params Control[] items)
+        {
+            StackPanel r = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            foreach (Control c in items) { c.VerticalAlignment = VerticalAlignment.Center; r.Children.Add(c); }
+            return r;
+        }
+        static TextBlock Lbl(string text) { return new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center }; }
+        static CheckBox Chk(string text) { return new CheckBox { Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, MaxWidth = 400 } }; }
+        static ComboBox Combo(string[] items, double width) { return new ComboBox { ItemsSource = items, Width = width }; }
+        static NumericUpDown Num(int min, int max)
+        {
+            return new NumericUpDown { Minimum = min, Maximum = max, Increment = 1, FormatString = "0", Width = 120, Value = min };
+        }
+        static void Tip(Control c, string text) { ToolTip.SetTip(c, text); }
+        static bool On(CheckBox c) { return c.IsChecked == true; }
+        static int Val(NumericUpDown n) { return (int)(n.Value ?? n.Minimum); }
+        static decimal Clamp(NumericUpDown n, int v) { return Math.Max(n.Minimum, Math.Min(n.Maximum, v)); }
+
+        void ShowOptions(PlayOptions o)
+        {
+            txtApp.Text = o.AppName;
+            int i = Array.IndexOf(Logic.Resolutions, o.Resolution);
+            cmbRes.SelectedIndex = i < 0 ? 0 : i;
+            chkFull.IsChecked = o.Fullscreen;
+            chkPad.IsChecked = o.Gamepad;
+            chkScreenOff.IsChecked = o.ScreenOff;
+            numFps.Value = Clamp(numFps, o.MaxFps);
+            numBitrate.Value = Clamp(numBitrate, o.BitrateMbit);
+            txtExtra.Text = o.Extra;
+            chkAuto.IsChecked = o.AutoCooling;
+            chkKeep.IsChecked = o.KeepGame;
+            chkMouse.IsChecked = o.MouseLock;
+            chkKeyboard.IsChecked = o.KeyboardUhid;
+            chkVsync.IsChecked = o.Vsync;
+            bool was = updatingUi;
+            updatingUi = true;
+            try
+            {
+                chkFanMax.IsChecked = o.FanMax; chkFanLocked.IsChecked = o.FanLocked; chkPhonePads.IsChecked = o.PhonePads; chkBypass.IsChecked = o.ChargeBypass;
+                chkVpad.IsChecked = o.Vpad;
+                int tl = Array.IndexOf(Logic.Triggers, o.TrigLeft), tr = Array.IndexOf(Logic.Triggers, o.TrigRight);
+                cmbTrigLeft.SelectedIndex = tl < 0 ? Array.IndexOf(Logic.Triggers, "LT") : tl;
+                cmbTrigRight.SelectedIndex = tr < 0 ? Array.IndexOf(Logic.Triggers, "RT") : tr;
+                chkPerf.IsChecked = o.Perf;
+                int pm = Array.IndexOf(Logic.PerfModes, Logic.SafePerfMode(o.PerfMode));
+                cmbPerfMode.SelectedIndex = pm < 0 ? 0 : pm;
+                chkCooler.IsChecked = o.Cooler;
+                chkCoolerPower.IsChecked = o.CoolerPower;
+                if (o.CoolerMode == "fixed") radCoolerFixed.IsChecked = true; else radCoolerSmart.IsChecked = true;
+                numCoolerLevel.Value = Clamp(numCoolerLevel, Logic.ClampCoolerLevel(o.CoolerLevel));
+            }
+            finally { updatingUi = was; }
+            coolerTicked = On(chkCooler);
+            UpdateCoolerEnabled();
+            UpdateTrigEnabled();
+            UpdatePerfEnabled();
+            UpdateNote();
+        }
+
+        PlayOptions ReadOptions()
+        {
+            PlayOptions o = new PlayOptions();
+            o.AppName = (txtApp.Text ?? "").Trim();
+            o.Resolution = cmbRes.SelectedItem == null ? Logic.Resolutions[0] : (string)cmbRes.SelectedItem;
+            o.Fullscreen = On(chkFull);
+            o.Gamepad = On(chkPad);
+            o.ScreenOff = On(chkScreenOff);
+            o.MaxFps = Val(numFps);
+            o.BitrateMbit = Val(numBitrate);
+            o.Extra = (txtExtra.Text ?? "").Trim();
+            o.AutoCooling = On(chkAuto);
+            o.KeepGame = On(chkKeep);
+            o.MouseLock = On(chkMouse);
+            o.KeyboardUhid = On(chkKeyboard);
+            o.Vsync = On(chkVsync);
+            o.FanMax = On(chkFanMax);
+            o.FanLocked = On(chkFanLocked);
+            o.PhonePads = On(chkPhonePads);
+            o.ChargeBypass = On(chkBypass);
+            o.Vpad = On(chkVpad);
+            o.TrigLeft = cmbTrigLeft.SelectedItem == null ? "LT" : Logic.SafeTrigger((string)cmbTrigLeft.SelectedItem);
+            o.TrigRight = cmbTrigRight.SelectedItem == null ? "RT" : Logic.SafeTrigger((string)cmbTrigRight.SelectedItem);
+            o.Perf = On(chkPerf);
+            o.PerfMode = cmbPerfMode.SelectedIndex < 0 ? "game" : Logic.PerfModes[cmbPerfMode.SelectedIndex];
+            o.Cooler = On(chkCooler);
+            o.CoolerPower = On(chkCoolerPower);
+            o.CoolerMode = radCoolerFixed.IsChecked == true ? "fixed" : "smart";
+            o.CoolerLevel = Logic.ClampCoolerLevel(Val(numCoolerLevel));
+            return o;
+        }
+
+        void SaveSettings()
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(settingsPath));
+                File.WriteAllText(settingsPath, Logic.OptionsToText(ReadOptions()), new UTF8Encoding(false));
+            }
+            catch (Exception ex) { Log("could not save settings: " + ex.Message); }
+        }
+
+        // v = values of Logic.CoolKeys; read = false before the phone was ever read.
+        void ApplyCooling(string[] v, bool read) { ApplyCooling(v, read, false); }
+
+        // failed = the read itself failed (adb error or timeout), as opposed to a read that returned nothing for a key.
+        void ApplyCooling(string[] v, bool read, bool failed)
+        {
+            if (read) { coolingRead = true; coolingFailed = failed; }
+            updatingUi = true;
+            try
+            {
+                SetAvailable(chkFan, Logic.Has(v[0]));
+                chkFan.IsChecked = Logic.IsOn(v[0]);
+                SetAvailable(chkLiquid, Logic.Has(v[2]));
+                chkLiquid.IsChecked = Logic.IsOn(v[2]);
+                SetAvailable(cmbPump, Logic.Has(v[3]));
+                lblPump.Opacity = cmbPump.IsEnabled ? 1 : 0.5;
+                cmbPump.SelectedIndex = Array.IndexOf(Logic.PumpSpeeds, v[3].Trim());
+                // The box is the saved preference: only its availability follows the phone, never its tick.
+                SetAvailable(chkBypass, v.Length > Logic.BypassIndex && Logic.Has(v[Logic.BypassIndex]));
+            }
+            finally { updatingUi = false; }
+        }
+
+        // Disabled controls keep their normal tooltip; an unavailable one shows why instead.
+        readonly Dictionary<Control, object> normalTips = new Dictionary<Control, object>();
+        void SetAvailable(Control c, bool available)
+        {
+            if (!normalTips.ContainsKey(c)) normalTips[c] = ToolTip.GetTip(c);
+            c.IsEnabled = available;
+            ToolTip.SetTip(c, available ? normalTips[c] : (coolingFailed ? CouldNotRead : (coolingRead ? NotAvailable : NotReadYet)));
+            ToolTip.SetShowOnDisabled(c, true);
+        }
+
+        void SetRunningUi()
+        {
+            bool running = IsRunning();
+            btnStart.IsEnabled = !running && !starting && !closing && !picking;
+            btnStop.IsEnabled = running && !closing;
+            btnPick.IsEnabled = !running && !starting && !closing && !picking;
+            grpDisplay.IsEnabled = !running && !starting;
+            txtApp.IsEnabled = !running && !starting;
+            if (closing)
+            {
+                grpCool.IsEnabled = false;
+                grpServer.IsEnabled = false;
+                grpCooler.IsEnabled = false;
+                btnSrvStatus.IsEnabled = false;
+            }
+        }
+
+        void Log(string line)
+        {
+            string text = DateTime.Now.ToString("HH:mm:ss") + "  " + line;
+            Console.WriteLine(text);   // also in the terminal, so nothing is lost when the window is gone
+            if (!Dispatcher.UIThread.CheckAccess())
+            {
+                // Off the UI thread: when the window is gone the line is dropped instead of touching controls.
+                if (windowGone) return;
+                UI(delegate { AppendLog(text); });
+                return;
+            }
+            AppendLog(text);
+        }
+
+        void AppendLog(string text)
+        {
+            if (logBox == null || windowGone) return;
+            logLines.Add(text);
+            if (logLines.Count > 250) logLines.RemoveRange(0, logLines.Count - 200);
+            logBox.Text = string.Join("\n", logLines);
+            logBox.CaretIndex = logBox.Text.Length;   // keeps the newest line in view
+        }
+
+        void UI(Action a)
+        {
+            if (windowGone) return;
+            Dispatcher.UIThread.Post(delegate { if (!windowGone) a(); });
+        }
+
+        void Warn(string message)
+        {
+            Log(message);
+            UI(delegate { var _ = Dialogs.Message(this, message, true, false); });
+        }
+
+        // ---------------- Start / Stop / Close ----------------
+        async void OnStart()
+        {
+            if (starting || IsRunning() || picking)
+            {
+                await Dialogs.Message(this, "scrcpy is already running from this panel.", false, false);
+                return;
+            }
+            PlayOptions o = ReadOptions();
+            string why = Logic.CheckAppName(o.AppName);
+            if (why != null) { await Dialogs.Message(this, why, true, false); return; }
+            string badExtra = Logic.CheckExtra(o.Extra);
+            if (badExtra != null) { await Dialogs.Message(this, badExtra, true, false); return; }
+            SaveSettings();
+            keepGameRun = o.KeepGame;
+            starting = true;
+            SetRunningUi();
+            work.Add(delegate
+            {
+                try { StartSequence(o); }
+                finally { UI(delegate { starting = false; SetRunningUi(); }); }
+            });
+        }
+
+        // Worker thread.
+        void StartSequence(PlayOptions o)
+        {
+            string other = OtherCastRunning();
+            if (other != null) { Warn(other + " Only one cast program at a time: close it first."); return; }
+            string st = FirstLine(Adb("get-state"));
+            if (st != "device") { Warn("No phone ready over adb (adb says: " + st + "). Connect the phone by USB and allow USB debugging."); return; }
+
+            if (remembered != null) RestoreCooling();   // retry an earlier restore that did not complete
+            bool badRead;
+            string[] v = ReadCooling(out badRead);
+            startValues = (string[])v.Clone();
+            UI(delegate { ApplyCooling(v, true, badRead); });
+            if (o.AutoCooling || o.ChargeBypass)
+            {
+                // Keys Start will change: fan on, liquid cooling on, the fan mode only when "Fan at maximum" is ticked
+                // (all three only with auto cooling), and charge bypass whenever it is ticked.
+                bool[] change = new bool[Logic.CoolKeys.Length];
+                change[0] = o.AutoCooling && CanChange(v[0]);
+                change[2] = o.AutoCooling && CanChange(v[2]);
+                change[1] = o.AutoCooling && o.FanMax && CanChange(v[1]);
+                change[Logic.BypassIndex] = o.ChargeBypass && CanChange(v[Logic.BypassIndex]);
+                if (o.ChargeBypass && !change[Logic.BypassIndex]) Log("charge bypass not available on this phone");
+                if (remembered == null) remembered = new string[Logic.CoolKeys.Length];
+                bool any = false;
+                for (int i = 0; i < change.Length; i++)
+                {
+                    // Values that are already remembered (failed earlier restore) are never overwritten with the current phone values.
+                    if (change[i] && remembered[i] == null) remembered[i] = v[i].Trim();
+                    if (remembered[i] != null) any = true;
+                }
+                if (!any) remembered = null;
+                SaveRestoreFile();      // on disk before the first change
+                if (remembered != null) Log("cooling remembered: " + Describe(remembered));
+                if (change[0]) Put(0, "1", "fan on (game)");
+                if (change[1]) Put(1, "0", "fan at maximum (game)");
+                if (change[2]) Put(2, "1", "liquid cooling on (game)");
+                if (change[Logic.BypassIndex]) WriteBypass(true);
+                bool badNow;
+                string[] now = ReadCooling(out badNow);
+                UI(delegate { ApplyCooling(now, true, badNow); });
+            }
+            if (closing) { RestoreCooling(); return; }
+
+            if (ServerInstalled())
+            {
+                if (o.Cooler) StartCoolerService();     // before the config, so the phone side can reach the cooler service
+                WriteServerConf(o);                     // a failure is logged, the launch goes on
+            }
+
+            // The window may have been closed while the steps above ran: do not launch, undo what was done.
+            if (closing) { RestoreCooling(); RemoveServerConf(); return; }
+
+            string args = Logic.BuildScrcpyArgs(o);
+            if (o.MouseLock && Logic.ExtraHasMouse(o.Extra)) Log("mouse mode taken from Extra options");
+            if (o.KeyboardUhid && Logic.ExtraHasKeyboard(o.Extra)) Log("keyboard mode taken from Extra options");
+            Log("picture sync to monitor: " + (Logic.VsyncEnv(o) != null ? "on" : "off"));
+            Log("starting scrcpy " + args);
+            try { LaunchScrcpy(args, Logic.VsyncEnv(o)); }
+            catch (Exception ex)
+            {
+                lock (procLock) scrcpy = null;
+                Warn("scrcpy could not be started: " + ex.Message);
+                RestoreCooling();
+                RemoveServerConf();
+                RefreshCooling();
+            }
+        }
+
+        const string StopWarning = "Stopping closes the game on the phone. Unsaved progress is lost. Stop?";
+
+        async void OnStop()
+        {
+            if (IsRunning() && !keepGameRun && !await Dialogs.Message(this, StopWarning, true, true)) return;
+            btnStop.IsEnabled = false;
+            work.Add(delegate
+            {
+                StopScrcpy();
+                RestoreCooling();
+                RemoveServerConf();
+                RefreshCooling();
+                UI(SetRunningUi);
+            });
+        }
+
+        void OnWindowClosing(object sender, WindowClosingEventArgs e)
+        {
+            if (closeReady) return;
+            if (e.CloseReason == WindowCloseReason.OSShutdown)
+            {
+                // No dialog, no cancel. Unrestored cooling values stay in restore.txt and are restored at the next panel start.
+                closing = true; closeReady = true;
+                try { SaveSettings(); statusTimer.Stop(); } catch { }
+                return;
+            }
+            e.Cancel = true;
+            if (closing || askingClose) return;
+            BeginClose();
+        }
+
+        async void BeginClose()
+        {
+            if ((IsRunning() || starting) && !keepGameRun)
+            {
+                askingClose = true;
+                bool yes;
+                try { yes = await Dialogs.Message(this, StopWarning, true, true); }
+                finally { askingClose = false; }
+                if (!yes) return;
+            }
+            closing = true;
+            SaveSettings();
+            statusTimer.Stop();
+            SetRunningUi();
+            Log("closing: stopping scrcpy and restoring cooling first...");
+            work.Add(delegate
+            {
+                try { StopScrcpy(); RestoreCooling(); RemoveServerConf(); }
+                catch (Exception ex) { Log("while closing: " + ex.Message); }
+                UI(delegate { closeReady = true; Close(); });
+            });
+        }
+
+        bool IsRunning()
+        {
+            Process p = scrcpy;
+            if (p == null) return false;
+            try { return !p.HasExited; } catch { return false; }
+        }
+
+        // Worker thread. Graceful first (SIGTERM: scrcpy closes its window and ends the stream), Kill only as the last resort.
+        // Windows asked the window to close (WM_CLOSE); on Linux the same clean shutdown is SIGTERM.
+        void StopScrcpy()
+        {
+            Process p = scrcpy;
+            if (p == null || !IsRunning()) return;
+            Log("asking scrcpy to close its window");
+            try { if (kill(p.Id, SIGTERM) != 0) Log("could not signal scrcpy (errno " + Marshal.GetLastPInvokeError() + ")"); }
+            catch (Exception ex) { Log("could not signal scrcpy: " + ex.Message); }
+            if (!p.WaitForExit(5000))
+            {
+                Log("scrcpy did not close within 5 s; it had to be ended (Kill)");
+                try { p.Kill(); p.WaitForExit(3000); }
+                catch (Exception ex) { Log("could not end scrcpy: " + ex.Message); }
+            }
+        }
+
+        // ---------------- the one scrcpy helper ----------------
+        void LaunchScrcpy(string args, string vsyncEnv)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(scrcpyPath, args);
+            psi.UseShellExecute = false; psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8; psi.StandardErrorEncoding = Encoding.UTF8;
+            psi.WorkingDirectory = dir;
+            psi.Environment["ADB"] = adbPath;   // the same adb as the panel (two different adb versions fight over the adb server)
+            if (vsyncEnv != null) psi.Environment["SDL_RENDER_VSYNC"] = vsyncEnv;
+            else psi.Environment.Remove("SDL_RENDER_VSYNC");   // do not inherit it from the panel's own environment
+            if (ServerInstalled())
+            {
+                psi.Environment["SCRCPY_SERVER_PATH"] = serverPath;
+                Log("using the RedCast server");
+            }
+            Process p = new Process();
+            p.StartInfo = psi;
+            p.EnableRaisingEvents = true;
+            DataReceivedEventHandler line = delegate(object s, DataReceivedEventArgs e) { if (!string.IsNullOrEmpty(e.Data)) Log("scrcpy: " + e.Data); };
+            p.OutputDataReceived += line;
+            p.ErrorDataReceived += line;
+            p.Exited += OnScrcpyExited;
+            lock (procLock) scrcpy = p;
+            p.Start();
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            UI(SetRunningUi);
+        }
+
+        void OnScrcpyExited(object sender, EventArgs e)
+        {
+            Process p = (Process)sender;
+            string code = "?";
+            try { code = p.ExitCode.ToString(CultureInfo.InvariantCulture); } catch { }
+            Log("scrcpy ended (exit code " + code + ")");
+            if (!closing)
+                work.Add(delegate { RestoreCooling(); RemoveServerConf(); RefreshCooling(); });
+            UI(delegate
+            {
+                lock (procLock) { if (scrcpy == p) scrcpy = null; }
+                SetRunningUi();
+            });
+        }
+
+        // ---------------- cooling (worker thread) ----------------
+        // failed = true when adb itself failed (an "error:" result, including a timeout); the values are then all "".
+        string[] ReadCooling(out bool failed)
+        {
+            string cmd = "shell \"";
+            for (int i = 0; i < Logic.CoolKeys.Length; i++)
+                cmd += "echo @" + i + "@$(settings get " + Logic.CoolTables[i] + " " + Logic.CoolKeys[i] + " 2>/dev/null); ";
+            string outp = Adb(cmd + "\"");
+            failed = outp.TrimStart().StartsWith("error:", StringComparison.Ordinal);
+            if (failed)
+            {
+                Log("could not read the phone (adb: " + FirstLine(outp) + ")");
+                return Logic.ParseMarked("", Logic.CoolKeys.Length);
+            }
+            return Logic.ParseMarked(outp, Logic.CoolKeys.Length);
+        }
+
+        void RefreshCooling()
+        {
+            if (closing) return;
+            string st = FirstLine(Adb("get-state"));
+            if (st != "device") return;
+            bool bad;
+            string[] v = ReadCooling(out bad);
+            UI(delegate { ApplyCooling(v, true, bad); });
+        }
+
+        // True when the write went through: settings put prints nothing on success, any output (including "error: ...") is a failure.
+        bool Put(int index, string value, string what)
+        {
+            if (!Logic.IsSafeValue(value)) { Log("not written (odd value): " + Logic.CoolKeys[index] + " = " + value); return false; }
+            string outp = Adb("shell settings put " + Logic.CoolTables[index] + " " + Logic.CoolKeys[index] + " " + value).Trim();
+            Log("phone: " + what + (outp.Length > 0 ? "  (adb: " + FirstLine(outp) + ")" : ""));
+            return outp.Length == 0;
+        }
+
+        // Worker thread. Writes charge bypass; after writing "1" reads it back once and unticks the box when the phone refused.
+        bool WriteBypass(bool on)
+        {
+            int idx = Logic.BypassIndex;
+            bool ok = Put(idx, on ? "1" : "0", "charge bypass " + (on ? "on" : "off"));
+            if (!on) return ok;
+            if (ok)
+            {
+                string back = FirstLine(Adb("shell settings get " + Logic.CoolTables[idx] + " " + Logic.CoolKeys[idx]));
+                if (back == "1") return true;
+                Log("the phone refused charge bypass (charger connected? battery above 20 %?)");
+            }
+            UI(delegate
+            {
+                bool was = updatingUi;
+                updatingUi = true;
+                try { chkBypass.IsChecked = false; }
+                finally { updatingUi = was; }
+                SaveSettings();
+            });
+            return false;
+        }
+
+        // Worker thread. The box was toggled: written at once. While a game from this panel runs the original value is
+        // remembered (and restored after); with no game it is a plain phone switch and is not restored.
+        void ToggleBypass(bool on)
+        {
+            int idx = Logic.BypassIndex;
+            if (IsRunning() && startValues != null && CanChange(startValues[idx]))
+            {
+                if (remembered == null) remembered = new string[Logic.CoolKeys.Length];
+                if (remembered[idx] == null) remembered[idx] = startValues[idx].Trim();
+                SaveRestoreFile();
+            }
+            WriteBypass(on);
+        }
+
+        // ---------------- app list (Pick...) ----------------
+        // UI thread.
+        void OnPick()
+        {
+            try
+            {
+                if (picking || starting || closing || IsRunning()) return;
+                if (appCache != null && (DateTime.UtcNow - appCacheTime).TotalMinutes < 5) { ShowPickDialog(appCache); return; }
+                StartFetch(delegate(List<AppEntry> r) { if (r != null) ShowPickDialog(r); });
+            }
+            catch (Exception ex) { Log("pick: " + ex.Message); }
+        }
+
+        // UI thread. Queues one fetch on the worker; done(list or null) runs on the UI thread afterwards.
+        void StartFetch(Action<List<AppEntry>> done)
+        {
+            picking = true;
+            SetRunningUi();
+            Log("reading the app list from the phone...");
+            work.Add(delegate
+            {
+                List<AppEntry> r = null;
+                try { r = FetchApps(); }
+                catch (Exception ex) { Log("app list: " + ex.Message); }
+                UI(delegate
+                {
+                    picking = false;
+                    SetRunningUi();
+                    try
+                    {
+                        if (r != null) { appCache = r; appCacheTime = DateTime.UtcNow; }
+                        if (done != null && !closing) done(r);
+                    }
+                    catch (Exception ex) { Log("pick: " + ex.Message); }
+                });
+            });
+        }
+
+        // Worker thread. User apps sorted by label, or null (reason logged) when nothing usable came back.
+        List<AppEntry> FetchApps()
+        {
+            string st = FirstLine(Adb("get-state"));
+            if (st != "device") { Log("app list not read: no phone ready over adb (adb says: " + st + ")"); return null; }
+            string other = OtherCastRunning();
+            if (other != null) { Log("app list not read: " + other); return null; }
+            string failure;
+            string text = RunListApps(out failure);
+            if (failure != null) { Log("app list not read: " + failure); return null; }
+            List<AppEntry> users = new List<AppEntry>();
+            foreach (AppEntry e in Logic.ParseAppList(text)) if (!e.IsSystem) users.Add(e);
+            users.Sort(delegate(AppEntry x, AppEntry y) { return string.Compare(x.Label, y.Label, StringComparison.CurrentCultureIgnoreCase); });
+            if (users.Count == 0) { Log("no apps found"); return null; }
+            Log("app list: " + users.Count.ToString(CultureInfo.InvariantCulture) + " apps");
+            return users;
+        }
+
+        // Worker thread. The small helper for the one-off "scrcpy --list-apps" (stock server, own child only, 40 s limit).
+        string RunListApps(out string failure)
+        {
+            failure = null;
+            lock (adbLock)
+            {
+                Process p = null;
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo(scrcpyPath, "--list-apps");
+                    psi.UseShellExecute = false; psi.CreateNoWindow = true;
+                    psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
+                    psi.StandardOutputEncoding = Encoding.UTF8; psi.StandardErrorEncoding = Encoding.UTF8;
+                    psi.WorkingDirectory = dir;
+                    psi.Environment["ADB"] = adbPath;
+                    // The stock server is used for this call.
+                    if (File.Exists(stockServerPath)) psi.Environment["SCRCPY_SERVER_PATH"] = stockServerPath;
+                    else psi.Environment.Remove("SCRCPY_SERVER_PATH");
+                    StringBuilder sb = new StringBuilder();
+                    object sbLock = new object();
+                    DataReceivedEventHandler line = delegate(object s, DataReceivedEventArgs e)
+                    {
+                        if (e.Data != null) lock (sbLock) sb.Append(e.Data).Append('\n');
+                    };
+                    p = new Process();
+                    p.StartInfo = psi;
+                    p.OutputDataReceived += line;
+                    p.ErrorDataReceived += line;
+                    p.Start();
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+                    DateTime t0 = DateTime.UtcNow;
+                    while (!p.WaitForExit(200))
+                    {
+                        bool timedOut = (DateTime.UtcNow - t0).TotalMilliseconds > 40000;
+                        if (timedOut || closing)
+                        {
+                            try { p.Kill(); p.WaitForExit(3000); } catch { }
+                            failure = timedOut ? "scrcpy --list-apps did not answer within 40 s (it was ended)" : "cancelled (closing)";
+                            return "";
+                        }
+                    }
+                    p.WaitForExit();    // lets the asynchronous output readers finish
+                    string result;
+                    lock (sbLock) result = sb.ToString();
+                    if (p.ExitCode != 0 && Logic.ParseAppList(result).Count == 0)
+                        failure = "scrcpy --list-apps failed (exit code " + p.ExitCode.ToString(CultureInfo.InvariantCulture) + "): " + FirstLine(result);
+                    return result;
+                }
+                catch (Exception ex) { failure = "scrcpy --list-apps could not run: " + ex.Message; return ""; }
+                finally { if (p != null) p.Dispose(); }
+            }
+        }
+
+        // UI thread. Modal list of the user apps; OK puts the chosen label into the app-name box.
+        async void ShowPickDialog(List<AppEntry> apps)
+        {
+            if (closing || windowGone) return;
+            string chosen = await Dialogs.PickApp(this, apps, delegate(Action<List<AppEntry>> done)
+            {
+                if (picking || closing) { done(null); return; }
+                StartFetch(done);
+            });
+            if (chosen != null && !closing)
+            {
+                txtApp.Text = chosen;
+                SaveSettings();
+            }
+        }
+
+        // A key Start may change: the phone has it and its current value can be written back later.
+        static bool CanChange(string v)
+        {
+            return Logic.Has(v) && Logic.IsSafeValue(v.Trim());
+        }
+
+        // restore.txt mirrors "remembered": written before Start changes anything, removed after a full restore.
+        void SaveRestoreFile()
+        {
+            try
+            {
+                if (remembered == null) { if (File.Exists(restorePath)) File.Delete(restorePath); return; }
+                Directory.CreateDirectory(Path.GetDirectoryName(restorePath));
+                File.WriteAllText(restorePath, Logic.RestoreToText(remembered), new UTF8Encoding(false));
+            }
+            catch (Exception ex) { Log("could not save " + restorePath + ": " + ex.Message); }
+        }
+
+        // Worker thread. The remembered values are cleared only when every write went through.
+        void RestoreCooling()
+        {
+            string[] r = remembered;
+            if (r == null) return;
+            if (FirstLine(Adb("get-state")) != "device")
+            {
+                Log("cooling NOT restored: phone not connected");
+                return;
+            }
+            List<string> failed = new List<string>();
+            for (int i = 0; i < r.Length; i++)
+            {
+                if (r[i] == null) continue;
+                string v = Logic.RestoreValueFor(Logic.CoolKeys[i], r[i]);
+                if (!Put(i, v, "restore " + Logic.CoolKeys[i] + " = " + v)) failed.Add(Logic.CoolKeys[i]);
+            }
+            if (failed.Count == 0)
+            {
+                remembered = null;
+                SaveRestoreFile();
+                Log("cooling restored");
+            }
+            else Log("cooling NOT restored, failed: " + string.Join(", ", failed.ToArray()) + " (kept for a later attempt)");
+        }
+
+        // Worker thread. "Fan at maximum" changed while a game from this panel runs: write it and remember the original once.
+        void FanModeDuringGame(bool on)
+        {
+            if (!IsRunning() || startValues == null) return;
+            if (!CanChange(startValues[1])) { Log("fan mode not available on this phone"); return; }
+            if (remembered == null) remembered = new string[Logic.CoolKeys.Length];
+            if (remembered[1] == null) remembered[1] = startValues[1].Trim();
+            SaveRestoreFile();
+            Put(1, on ? "0" : "1", on ? "fan at maximum" : "fan smart");
+        }
+
+        // ---------------- RedCast server config (worker thread) ----------------
+        // True when the write went through (the command prints nothing on success; any output, including "error: ...", is a failure).
+        bool WriteServerConf(PlayOptions o)
+        {
+            bool smart = o.CoolerMode != "fixed";
+            Log("server options: fan while locked " + (o.FanLocked ? "ON" : "OFF") + ", phone controllers " + (o.PhonePads ? "ON" : "OFF")
+                + ", triggers " + (o.Vpad ? "ON (left " + Logic.SafeTrigger(o.TrigLeft) + ", right " + Logic.SafeTrigger(o.TrigRight) + ")" : "OFF")
+                + ", " + Logic.PerfSummary(o.Perf, o.PerfMode)
+                + ", " + Logic.CoolerSummary(o.Cooler, o.CoolerPower, smart, o.CoolerLevel));
+            string cmd = Logic.BuildConfCommand(Logic.BuildServerConf(o.FanLocked, o.PhonePads, o.Vpad, o.TrigLeft, o.TrigRight,
+                o.Cooler, o.CoolerPower, smart, o.CoolerLevel, o.Perf, o.PerfMode));
+            if (cmd == null) { Log("server options NOT written (config text refused)"); return false; }
+            confOnPhone = true;     // even a failed write may have left the tmp file
+            string outp = Adb(cmd).Trim();
+            if (outp.Length > 0) { Log("server options NOT written (adb: " + FirstLine(outp) + ")"); return false; }
+            return true;
+        }
+
+        // Worker thread. Fixed command, no user text. Errors are logged and never stop the caller.
+        void StartCoolerService()
+        {
+            Log("cooler: asked the cooler app to keep its control service running");
+            string outp = Adb(Logic.CoolerServiceCommand).Trim();
+            if (outp.StartsWith("error", StringComparison.OrdinalIgnoreCase))
+                Log("cooler: the cooler app did not accept the request (adb: " + FirstLine(outp) + ")");
+        }
+
+        // After scrcpy has ended and the cooling restore. Only when this panel wrote a config and the phone is connected; never fatal.
+        void RemoveServerConf()
+        {
+            if (!confOnPhone) return;
+            if (FirstLine(Adb("get-state")) != "device") { Log("server options file NOT removed: phone not connected"); return; }
+            string outp = Adb(Logic.ConfRemoveCommand).Trim();
+            if (outp.Length > 0) { Log("server options file NOT removed (adb: " + FirstLine(outp) + ")"); return; }
+            confOnPhone = false;
+        }
+
+        // One-off read of the server's status file into the log.
+        void ReadServerStatus()
+        {
+            string outp = Adb(Logic.StatusCommand).Trim();
+            if (outp.IndexOf("No such file", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                Log("no status file (the RedCast server is not running)");
+                return;
+            }
+            if (outp.StartsWith("error:")) { Log("server status not read (adb: " + FirstLine(outp) + ")"); return; }
+            if (outp.Length == 0) { Log("server status: the status file is empty"); return; }
+            Log("server status:");
+            foreach (string l in outp.Split('\n'))
+            {
+                string t = l.Trim();
+                if (t.Length > 0) Log("  " + t);
+            }
+        }
+
+        static string Describe(string[] v)
+        {
+            List<string> parts = new List<string>();
+            for (int i = 0; i < v.Length; i++)
+                if (v[i] != null) parts.Add(Logic.CoolKeys[i] + "=" + (v[i].Length == 0 ? "(none)" : v[i]));
+            return string.Join(", ", parts.ToArray());
+        }
+
+        // ---------------- status line ----------------
+        void PollStatus()
+        {
+            if (chkStatus.IsChecked != true || statusPending || closing) return;
+            statusPending = true;
+            work.Add(delegate
+            {
+                try
+                {
+                    string outp = Adb("shell \"echo @0@$(settings get global game_fan_off_on 2>/dev/null); dumpsys thermalservice\"");
+                    string text;
+                    if (outp.TrimStart().StartsWith("error: adb timed out")) text = "adb did not answer in time";
+                    else if (outp.IndexOf("@0@") < 0) text = "phone not connected";
+                    else text = Logic.FormatStatus(Logic.ParseMarked(outp, 1)[0], Logic.ParseThermal(outp));
+                    UI(delegate { if (chkStatus.IsChecked == true) lblStatus.Text = text; });
+                }
+                finally { statusPending = false; }
+            });
+        }
+
+        // ---------------- other cast programs ----------------
+        // Detection only: true when a process with this name exists (never touched).
+        static bool ProcessRunning(string name)
+        {
+            try
+            {
+                Process[] ps = Process.GetProcessesByName(name);
+                bool any = ps.Length > 0;
+                foreach (Process x in ps) x.Dispose();
+                return any;
+            }
+            catch { return false; }
+        }
+
+        // Windows also looked for SmartCast Studio (Windows-only) and for a RedCast console window; on Linux the RedCast
+        // viewer is its own program named RedCast.
+        string OtherCastRunning()
+        {
+            if (ProcessRunning("scrcpy")) return "Another scrcpy is running (not started by this panel).";
+            if (ProcessRunning("RedCast")) return "RedCast is running.";
+            return null;
+        }
+
+        // ---------------- plumbing ----------------
+        void WorkerLoop()
+        {
+            foreach (Action a in work.GetConsumingEnumerable())
+            {
+                try { a(); }
+                catch (Exception ex)
+                {
+                    try { Log("error: " + ex.Message); } catch { }
+                }
+            }
+        }
+
+        // The one adb helper: output captured, never two at once.
+        string Adb(string arguments)
+        {
+            lock (adbLock)
+            {
+                // Never waits forever: 15 s (30 s for dumpsys), then only this adb client is killed (never the adb server).
+                int limitMs = arguments.IndexOf("dumpsys", StringComparison.OrdinalIgnoreCase) >= 0 ? 30000 : 15000;
+                Process p = null;
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo(adbPath, arguments);
+                    psi.UseShellExecute = false; psi.CreateNoWindow = true;
+                    psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
+                    psi.RedirectStandardInput = true;
+                    psi.WorkingDirectory = dir;
+                    p = Process.Start(psi);
+                    try { p.StandardInput.Close(); } catch { }
+                    Task<string> outT = p.StandardOutput.ReadToEndAsync();
+                    Task<string> errT = p.StandardError.ReadToEndAsync();
+                    if (!p.WaitForExit(limitMs))
+                    {
+                        try { p.Kill(); p.WaitForExit(2000); } catch { }
+                        return "error: adb timed out after " + (limitMs / 1000).ToString(CultureInfo.InvariantCulture) + " s";
+                    }
+                    string output = outT.Wait(3000) ? outT.Result : "";
+                    string err = errT.Wait(3000) ? errT.Result : "";
+                    return output + err;
+                }
+                catch (Exception ex) { return "error: adb failed: " + ex.Message; }
+                finally { if (p != null) p.Dispose(); }
+            }
+        }
+
+        static string FirstLine(string s)
+        {
+            foreach (string l in (s ?? "").Split('\n')) { string t = l.Trim(); if (t.Length > 0) return t; }
+            return "";
+        }
+    }
+}
