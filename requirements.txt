@@ -1,0 +1,66 @@
+RedCast / RedCast Play - requirements
+=====================================
+
+RedCast is a Windows C# project, NOT Python. There is nothing to `pip install`
+- this file just lists what the PC needs. The project compiles itself in memory
+with the C# compiler that ships with Windows, so there is no build step, no SDK,
+and no admin rights.
+
+RUNTIME (must be on the PC)
+---------------------------
+- Windows 10 or 11, 64-bit.
+- Windows PowerShell 5.1 (built in - the .bat launchers use it).
+- .NET Framework 4.x (built in on Win10/11 - provides the in-memory C# compiler
+  used by Add-Type, plus System.Windows.Forms / System.Drawing for RedCast Play).
+- No Python, no .NET SDK, no Visual Studio, no admin rights.
+
+BUNDLED DEPENDENCIES (already in bin\, nothing to download)
+-----------------------------------------------------------
+From scrcpy 5.0.1 (https://github.com/Genymobile/scrcpy), BSD-2 license:
+  bin\adb.exe                Android Debug Bridge
+  bin\AdbWinApi.dll          adb support DLL
+  bin\AdbWinUsbApi.dll       adb USB support DLL
+  bin\scrcpy.exe             scrcpy (RedCast Play launches games through it)
+  bin\scrcpy-server          scrcpy device server
+  bin\scrcpy-server-redcast  patched server used by RedCast
+  bin\SDL3.dll               SDL3 (window + rendering + audio)
+  bin\avcodec-63.dll         FFmpeg - H.264 decode
+  bin\avformat-63.dll        FFmpeg
+  bin\avutil-61.dll          FFmpeg
+  bin\swresample-7.dll       FFmpeg - audio resample
+  bin\libusb-1.0.dll         USB
+  Keep the whole bin\ folder together: the DLL version numbers must match what
+  RedCast.cs expects. If you ever swap in a newer scrcpy, re-copy the matching
+  avcodec/avformat/avutil/swresample/SDL3 DLLs with it.
+
+PROJECT FILES
+-------------
+  RedCast.cs        viewer source (compiled in memory by RedCast.bat)
+  RedCast.bat       launcher - double-click this
+  RedCastPlay.cs    cooling / game-launch control-panel source
+  RedCastPlay.bat   launcher for the control panel
+  README.md         full docs
+
+PHONE
+-----
+- RedMagic / nubia phone with the nubia cast app (cn.nubia.touping).
+  Built against cast app 16.2.17 on a RedMagic 11 Pro (NX809J, Android 16,
+  RedMagic OS 11.5). Other models untested.
+- USB debugging on, phone plugged in by cable.
+- Do NOT run SmartCast Studio at the same time.
+
+RUN IT
+------
+1. Unblock the files if Windows flags them (see note below).
+2. Phone: USB debugging on, cable in.
+3. Double-click RedCast.bat (viewer) or RedCastPlay.bat (cooling panel).
+
+WORK-PC / "MARK OF THE WEB" NOTE
+--------------------------------
+Files that arrive inside a downloaded zip are tagged "from the internet", which
+can make Windows block the .bat, the DLLs or adb.exe. If it refuses to start,
+unblock the whole folder (no admin needed): open PowerShell, cd into the RedCast
+folder, and run:
+    Get-ChildItem -Recurse | Unblock-File
+Corporate antivirus or app-control (SmartScreen, AppLocker, WDAC) may still
+quarantine adb.exe or scrcpy.exe - that is a policy on the PC, not a RedCast bug.

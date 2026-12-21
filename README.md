@@ -1,0 +1,119 @@
+# RedCast
+
+A low-latency PC viewer for the wired screen cast of RedMagic / nubia phones. It replaces SmartCast Studio on
+the PC, so the phone's own **"game in external window"** mode (floating bubble, phone as touchpad) works,
+without SmartCast's lag.
+
+- No exe and nothing to install. `RedCast.bat` compiles `RedCast.cs` in memory with the C# compiler
+  that ships with Windows. No admin rights needed.
+- Uses adb, FFmpeg and SDL3 from [scrcpy](https://github.com/Genymobile/scrcpy); they are not part of this repo.
+- Built and tested with a RedMagic 11 Pro (NX809J, Android 16, RedMagic OS 11.5, cast app 16.2.17) and scrcpy 5.0.1
+  on Windows 11. Other RedMagic / nubia models are untested; reports welcome.
+- At start the viewer prints the phone model, Android version and app versions, refuses phones without the nubia
+  cast app, and greys out menu items the phone does not have (fan, fan light, liquid cooling, external window,
+  game panel, separate sound). Please include those lines when you report a problem.
+- The protocol was worked out from cast app 16.2.17. With another version the viewer says so at start, and it stops
+  with a clear message if the phone's video does not match the known format (packet header, H.264 start codes,
+  setup packet first, pictures that decode) or warns if the phone's 2-second heartbeat never arrives.
+
+Not affiliated with or endorsed by nubia, ZTE or the scrcpy project. RedMagic, REDMAGIC and nubia are trademarks
+of their owners; they are named here only to say which phones this works with.
+
+## Setup
+
+1. Download the Windows 64-bit release of scrcpy and unpack it.
+2. Give the viewer scrcpy's files in one of these ways:
+   - copy `RedCast.bat` and `RedCast.cs` into the scrcpy folder, or
+   - set the environment variable `SCRCPY_DIR` to the scrcpy folder, or
+   - make a folder `bin` next to the bat and copy these from scrcpy into it:
+     `adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `avcodec-*.dll`, `avformat-*.dll`, `avutil-*.dll`,
+     `swresample-*.dll`, `libusb-1.0.dll`, `SDL3.dll`, `scrcpy-server`, `scrcpy.exe`.
+3. On the phone: enable USB debugging and plug in the cable.
+4. Double-click `RedCast.bat`. Close the window to stop.
+
+Do not run SmartCast Studio at the same time.
+
+## Controls
+
+| Input | Action |
+|---|---|
+| Mouse click / drag, wheel | Touch, scroll |
+| Keyboard | Keys |
+| Shift + right / middle / 4th / 5th click | Back / Home / app switch / notifications |
+| Alt+H, Alt+B, Alt+S, Alt+N | Home, Back, app switch, notifications |
+| Alt+Up, Alt+Down | Phone volume |
+| Alt+F, F11 | Fullscreen |
+
+**Real mouse and keyboard, for games:** start with `RedCast.bat --game`, or pick
+*Shortcuts > Input: real mouse and keyboard*. Click the picture to grab the mouse; press Left Alt on its own to
+free it. The viewer then runs scrcpy's helper on the phone (control only) and creates a USB-style mouse and
+keyboard there, attached to the external window when a game runs in it.
+
+Not every game takes a mouse. The Android port of Hades II (v1.2-beta) drops all mouse and touch input because of
+a bug in the port; it can be worked around without changing the app, see the separate Hades II notes.
+
+## Menus
+
+- **File**: fullscreen, restart cast, launch app in the external window, exit.
+  *Launch app* asks for an app name (part of it is enough, e.g. `hades`), finds it in the phone's app list (read
+  once with `scrcpy --list-apps`, your own apps before system apps) and opens it in the external window. If no
+  external window is open, it starts the app on the phone screen and then moves it there.
+  *Move the phone-screen app to the external window* / *Take the app out of the external window* do what the phone's
+  floating bubble and three-finger swipe do, with the same system command the bubble uses
+  (`service call display 51 ...`; the number 51 was read from this phone's system and may differ on other phones).
+  *Game Cube* takes the game out of the external window and opens the full Game Cube on the phone screen (it only
+  exists there), so you can change Diablo mode, cooling and so on from the PC in touch mode. Afterwards,
+  *Move the phone-screen app to the external window* puts the game back.
+- **Phone > Screen-off casting** toggles the phone's own "screen off while casting" mode (also the lock icon in the
+  game panel). While it is on, a cover over the phone screen catches mouse clicks meant for a game on the phone
+  screen, so turn it off when you play in screen copy mode.
+- When RedCast closes, it checks whether the phone hid its overlay windows (a RedMagic fault that can strike when a
+  cast starts or ends) and, if so, offers to restart the phone's system UI.
+- **Phone > Fix stuck power menu / invisible Game Cube** restarts the phone's system UI. Use it when the power menu
+  freezes the phone or the Game Cube opens but stays invisible (a phone fault seen after casting sessions).
+- **Video**: bitrate (applies at once), frame rate and resolution (restart the cast).
+- **Sound**: volume of the viewer, what the phone sends, the phone's "separate sound" switch
+  (the cast app plays on the PC, other apps stay on the phone), phone volume.
+- **Phone**: RedMagic cooling fan, fan mode, fan light, liquid cooling, the game panel switch below, and the cast
+  app's privacy mode (banner notifications, calls and similar are not shown in the cast; same switch as in the
+  phone's USB cast settings).
+
+**Game panel in the external window:** the phone has a small game panel for the external window (back, home,
+floating window, screen-off casting, mouse speed, key mapping, FPS overlay, performance mode). It opens from the
+bottom-left corner of the picture. The phone hides it during a PC cast; this switch makes it appear (ticking it
+brings the panel back at once, also with a game already in the external window). Use the real mouse mode to click it. How: while the switch is on,
+the viewer keeps the phone setting `tp_type_for_games` at 0 (the cast app writes 3 for a PC cast) and puts the old
+value back when the switch goes off or the viewer closes. Start option: `--game-panel`. It is not the full
+Game Cube: Diablo mode, the cooler and the other Game Cube items only appear for a game on the phone screen.
+- **Shortcuts**: Home, Back and so on, and the input mode.
+
+The title bar shows resolution, frames per second and bitrate.
+
+## Options
+
+`--fullscreen` `--game` `--bitrate N` (Mbit/s, default 16) `--fps N` (60/90/120/144) `--native`
+`--no-audio` `--no-control` `--left-key X` `--right-key Y` (send a keyboard key for that mouse button)
+`--game-panel` (game panel in the external window, see Menus)
+
+## Before you close it
+
+If a game is in the phone's external window, take it out on the phone first (three-finger swipe left on the
+touchpad, or the bubble), then close the viewer. The viewer asks the phone's cast app to stop and waits for it;
+it never force-stops that app while the external window is in use, because that can leave the phone stuck in
+that mode (dead gestures, no power menu) until a restart.
+
+## Limits
+
+- The phone's USB cast offers two sizes only: native and 2400 on the long side.
+- While the phone is locked the picture pauses; input still works.
+- The picture freezes while a menu is open.
+- In touch input mode with a game in the external window, the keyboard works but mouse clicks do not reach the
+  game; use the real mouse and keyboard mode there.
+
+## How it works
+
+The phone's cast app (`cn.nubia.touping`) speaks a protocol derived from an old scrcpy version: the phone
+connects to the PC three times through `adb reverse` (video, audio, control). The viewer decodes the H.264 video
+with FFmpeg and draws every frame at once with SDL3, plays the raw PCM sound, and sends touch, key and settings
+messages on the control connection. The phone's fan and sound switches are ordinary Android settings changed
+through `adb shell settings`.

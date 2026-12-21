@@ -1,0 +1,3 @@
+# scrcpy's files (adb, FFmpeg, SDL3, scrcpy-server) belong to other projects: get them from a scrcpy release.
+bin/
+*.log
