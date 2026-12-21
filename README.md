@@ -71,6 +71,9 @@ What differs from Windows:
   its own to free the mouse. To choose another key, put your own `--shortcut-mod=...` into *Extra scrcpy options*.
 - RedCast Play keeps its settings in `~/.config/RedCastPlay`.
 
+RedCast Play's *RedCast server* options and its clip-on cooler panel need the optional `bin/scrcpy-server-redcast`
+(Windows and Linux). Its source and build steps are in [server/](server/README.md).
+
 **Held keys reach the game as short taps (KDE Plasma):** that was a scrcpy 5.0.1 problem, and one more reason to
 use 5.1. Plasma's on-screen keyboard service (plasma-keyboard) has a "hold a key for accented letters" popup that
 takes over the keys of any window asking for text input, and scrcpy 5.0.1 always asked. A held A, S, D or E then

@@ -1,0 +1,31 @@
+scrcpy-server-redcast
+=====================
+
+scrcpy-server-redcast is a modified build of the server of scrcpy
+(https://github.com/Genymobile/scrcpy), version 5.1.
+
+scrcpy is
+  Copyright (C) 2018 Genymobile
+  Copyright (C) 2018-2026 Romain Vimont
+and is licensed under the Apache License, Version 2.0. A copy of that license
+is in LICENSE-scrcpy in this folder.
+
+Three files in src/ are scrcpy v5.1 files with changes:
+
+  src/com/genymobile/scrcpy/Server.java
+  src/com/genymobile/scrcpy/CleanUp.java
+  src/com/genymobile/scrcpy/video/NewDisplayCapture.java
+
+Every changed line in them ends with the comment "// redcast": the calls into
+the com.genymobile.scrcpy.redcast package. Each file also has a first line
+saying that it was modified.
+
+The files in src/com/genymobile/scrcpy/redcast/ are not part of scrcpy. They
+were written for RedCast and are under this repository's MIT license (see
+LICENSE in the repository root). They live in scrcpy's package name only so
+that they can be compiled together with scrcpy's server.
+
+The rest of scrcpy's server source is not in this repository: build.sh takes
+it from a scrcpy v5.1 source tree.
+
+RedCast is not affiliated with or endorsed by the scrcpy project.

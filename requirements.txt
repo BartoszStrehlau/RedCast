@@ -47,8 +47,9 @@ Google's platform-tools:
 
 OPTIONAL: bin\scrcpy-server-redcast (RedCast Play only)
 -------------------------------------------------------
-A custom phone-side server built for RedCast Play. It is NOT part of scrcpy and
-is not published yet. Without it RedCast Play still works; only the
+A custom phone-side server built for RedCast Play. It is NOT part of scrcpy.
+Its source and build steps are in server/ (see server/README.md); no built file
+is in the repo. Without it RedCast Play still works; only the
 "RedCast server" options (fan while locked, phone controllers, shoulder
 triggers as gamepad buttons, performance mode) and the clip-on cooler panel are
 greyed out ("not installed").
@@ -62,6 +63,7 @@ PROJECT FILES
   RedCastPlay.cs    cooling / game-launch control-panel source
   RedCastPlay.bat   launcher for the control panel
   README.md         full docs
+  server/           source of the optional scrcpy-server-redcast (see above)
 
 PHONE
 -----
@@ -125,7 +127,8 @@ Unpack it and copy these into a folder named bin next to the .sh files:
   bin/adb                    Android Debug Bridge (or use the one on PATH)
   bin/scrcpy.png             scrcpy's window icon
   bin/disconnected.png       scrcpy's "disconnected" picture
-Optional, as on Windows: bin/scrcpy-server-redcast (RedCast Play only).
+Optional, as on Windows: bin/scrcpy-server-redcast (RedCast Play only), built
+with server/build.sh.
 
 LINUX PROJECT FILES
   RedCast.sh                      launcher for the viewer
