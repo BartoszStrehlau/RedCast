@@ -1204,7 +1204,30 @@ public static class Program
         lastTitle = 0;
     }
 
-    const string ScrcpyServerVersion = "5.0.1";   // version of bin/scrcpy-server (from the scrcpy 5.0.1 release)
+    // The version scrcpy-server expects its client to name. Like on Windows it is read from the scrcpy program in the
+    // same folder (scrcpy --version, e.g. "scrcpy 5.1 <...>"); without that program, the release the docs name.
+    const string DefaultScrcpyVersion = "5.1";
+    static string scrcpyServerVersion;
+    static string ScrcpyServerVersion
+    {
+        get
+        {
+            if (scrcpyServerVersion != null) return scrcpyServerVersion;
+            string version = DefaultScrcpyVersion;
+            try
+            {
+                string exe = Path.Combine(scrcpyDir ?? AppContext.BaseDirectory, "scrcpy");
+                if (File.Exists(exe))
+                {
+                    string[] words = Run(exe, "--version").Split(new char[] { ' ', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (words.Length >= 2 && words[0] == "scrcpy" && System.Text.RegularExpressions.Regex.IsMatch(words[1], "^[0-9]+(\\.[0-9]+){1,2}$")) version = words[1];
+                }
+            }
+            catch { }
+            scrcpyServerVersion = version;
+            return version;
+        }
+    }
 
     // Push scrcpy's server to the phone (only when it is not there already in the same size).
     static void PushServer(string server)
@@ -1218,8 +1241,7 @@ public static class Program
     {
         string server = Path.Combine(scrcpyDir, "scrcpy-server");
         if (!File.Exists(server)) throw new Exception("scrcpy-server is missing next to RedCast: " + server);
-        // The helper only accepts a client that names its own version. Windows read it from scrcpy.exe --version;
-        // here no scrcpy program is needed, the version of the bundled server file is known.
+        // The helper only accepts a client that names its own version (see ScrcpyServerVersion).
         string version = ScrcpyServerVersion;
 
         // With the game in the phone's "external window", the game lives on its own display. Tell the helper

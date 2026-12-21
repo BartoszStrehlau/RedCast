@@ -1107,7 +1107,7 @@ public static class Program
     {
         string server = Path.Combine(scrcpyDir, "scrcpy-server"), exe = Path.Combine(scrcpyDir, "scrcpy.exe");
         if (!File.Exists(server) || !File.Exists(exe)) throw new Exception("scrcpy-server or scrcpy.exe is missing in the scrcpy folder");
-        // The helper only accepts a client that names the same version, e.g. "scrcpy 5.0.1 <...>".
+        // The helper only accepts a client that names the same version, e.g. "scrcpy 5.1 <...>".
         string[] words = Run(exe, "--version").Split(new char[] { ' ', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
         if (words.Length < 2) throw new Exception("could not read the scrcpy version");
         string version = words[1];

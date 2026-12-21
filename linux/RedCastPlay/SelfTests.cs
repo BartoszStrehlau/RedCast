@@ -311,6 +311,7 @@ namespace RedCastPlay
                 + " - com.only.package\n"
                 + "com.bare.package\n"
                 + "[server] INFO: List of apps:\n"
+                + "[server] List of apps:\n"   // scrcpy 5.1 prints the list header without "INFO:"
                 + "\n"
                 + " ? Weird marker   com.example.weird\n"
                 + " - No dot   nodot\n"

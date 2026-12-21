@@ -17,13 +17,13 @@ RUNTIME (already on any Windows 10/11 PC)
     https://dotnet.microsoft.com/download/dotnet-framework/net481
 - No Python, no .NET SDK, no Visual Studio, no admin rights.
 
-SCRCPY 5.0.1 (download once, copy into bin\)
---------------------------------------------
+SCRCPY 5.1 (download once, copy into bin\)
+------------------------------------------
 bin\ is not in the git repo (see .gitignore). Download the Windows 64-bit zip
-of scrcpy 5.0.1 (BSD-2 / Apache-2.0, https://github.com/Genymobile/scrcpy):
-    https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1
-    file: scrcpy-win64-v5.0.1.zip
-Use exactly 5.0.1: RedCast's real mouse/keyboard mode starts scrcpy's helper on
+of scrcpy 5.1 (BSD-2 / Apache-2.0, https://github.com/Genymobile/scrcpy):
+    https://github.com/Genymobile/scrcpy/releases/tag/v5.1
+    file: scrcpy-win64-v5.1.zip
+Use exactly 5.1: RedCast's real mouse/keyboard mode starts scrcpy's helper on
 the phone, and that helper only accepts a client naming the same version.
 
 Unpack it and copy these into a folder named bin next to the .bat files:
@@ -52,6 +52,8 @@ is not published yet. Without it RedCast Play still works; only the
 "RedCast server" options (fan while locked, phone controllers, shoulder
 triggers as gamepad buttons, performance mode) and the clip-on cooler panel are
 greyed out ("not installed").
+It has to be built for the same scrcpy version as the scrcpy in bin: a build
+made for scrcpy 5.0.1 is refused by scrcpy 5.1 (version mismatch).
 
 PROJECT FILES
 -------------
@@ -114,9 +116,9 @@ Plasma on Wayland); the package names below are Fedora's.
   first build (needs internet once).
     https://avaloniaui.net
 
-SCRCPY 5.0.1 ON LINUX (download once, copy into bin/)
-    https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1
-    file: scrcpy-linux-x86_64-v5.0.1.tar.gz
+SCRCPY 5.1 ON LINUX (download once, copy into bin/)
+    https://github.com/Genymobile/scrcpy/releases/tag/v5.1
+    file: scrcpy-linux-x86_64-v5.1.tar.gz
 Unpack it and copy these into a folder named bin next to the .sh files:
   bin/scrcpy                 scrcpy (RedCast Play launches games through it)
   bin/scrcpy-server          scrcpy's phone-side helper (must be in bin/)
@@ -125,19 +127,11 @@ Unpack it and copy these into a folder named bin next to the .sh files:
   bin/disconnected.png       scrcpy's "disconnected" picture
 Optional, as on Windows: bin/scrcpy-server-redcast (RedCast Play only).
 
-Only if held keys reach the game as short taps (KDE Plasma, see README.md):
-linux/scrcpy-keyfix/build-scrcpy.sh builds scrcpy 5.0.1 with a small patch into
-bin/. It needs git, gcc, meson, ninja, pkg-config and the development packages
-of SDL3, FFmpeg, libusb and libdrm:
-  Fedora: git gcc meson ninja-build pkgconf-pkg-config SDL3-devel
-          ffmpeg-free-devel libusb1-devel libdrm-devel
-
 LINUX PROJECT FILES
   RedCast.sh                      launcher for the viewer
   RedCastPlay.sh                  launcher for the control panel
   linux/RedCast/                  viewer source (RedCast.cs) and project file
   linux/RedCastPlay/              control-panel source and project file
-  linux/scrcpy-keyfix/            keyfix.patch and build-scrcpy.sh for scrcpy
 
 RUN IT ON LINUX
 1. Phone: USB debugging on, cable in.

@@ -9,7 +9,8 @@ without SmartCast's lag.
 - There is a Linux version too (`RedCast.sh`, `RedCastPlay.sh`, source in `linux/`): see [Setup on Linux](#setup-on-linux).
 - Uses adb, FFmpeg and SDL3 from [scrcpy](https://github.com/Genymobile/scrcpy); they are not part of this repo.
 - Built and tested with a RedMagic 11 Pro (NX809J, Android 16, RedMagic OS 11.5, cast app 16.2.17) and scrcpy 5.0.1
-  on Windows 11. Other RedMagic / nubia models are untested; reports welcome.
+  on Windows 11. The move to scrcpy 5.1 has been tested on Linux only so far. Other RedMagic / nubia models are
+  untested; reports welcome.
 - At start the viewer prints the phone model, Android version and app versions, refuses phones without the nubia
   cast app, and greys out menu items the phone does not have (fan, fan light, liquid cooling, external window,
   game panel, separate sound). Please include those lines when you report a problem.
@@ -22,10 +23,10 @@ of their owners; they are named here only to say which phones this works with.
 
 ## Setup
 
-1. Download the Windows 64-bit release of scrcpy **5.0.1**
-   ([release page](https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1),
-   direct: [scrcpy-win64-v5.0.1.zip](https://github.com/Genymobile/scrcpy/releases/download/v5.0.1/scrcpy-win64-v5.0.1.zip))
-   and unpack it. Use exactly 5.0.1: the real mouse and keyboard mode only works with the scrcpy version it names.
+1. Download the Windows 64-bit release of scrcpy **5.1**
+   ([release page](https://github.com/Genymobile/scrcpy/releases/tag/v5.1),
+   direct: [scrcpy-win64-v5.1.zip](https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-win64-v5.1.zip))
+   and unpack it. Use exactly 5.1: the real mouse and keyboard mode only works with the scrcpy version it names.
    Everything else is built into Windows 10/11; see [requirements.txt](requirements.txt) for the full list.
 2. Give the viewer scrcpy's files in one of these ways:
    - copy `RedCast.bat` and `RedCast.cs` into the scrcpy folder, or
@@ -44,18 +45,18 @@ The Linux version is the same viewer and the same RedCast Play panel (it starts 
 switches the phone's cooling), built with the .NET SDK. Its source is in `linux/`, its launchers are `RedCast.sh`
 and `RedCastPlay.sh`. The Windows files are not used on Linux.
 
-Built on Bazzite (Fedora 45, KDE Plasma on Wayland) with the same phone and scrcpy 5.0.1. RedCast Play has been
+Built on Bazzite (Fedora 45, KDE Plasma on Wayland) with the same phone and scrcpy 5.1. RedCast Play has been
 used there for long game sessions. The viewer builds and passes `--self-test`, but has **not been run against a
 phone yet**; reports welcome.
 
 1. Install what it needs: the **.NET 10 SDK**, **SDL3**, the **FFmpeg 9** libraries (`libavcodec.so.63`,
    `libavutil.so.61`) and, for the viewer's menu, **kdialog**. [requirements.txt](requirements.txt) has the links
    and package names.
-2. Download the Linux release of scrcpy **5.0.1**
-   ([release page](https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1),
-   direct: [scrcpy-linux-x86_64-v5.0.1.tar.gz](https://github.com/Genymobile/scrcpy/releases/download/v5.0.1/scrcpy-linux-x86_64-v5.0.1.tar.gz)),
+2. Download the Linux release of scrcpy **5.1**
+   ([release page](https://github.com/Genymobile/scrcpy/releases/tag/v5.1),
+   direct: [scrcpy-linux-x86_64-v5.1.tar.gz](https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-linux-x86_64-v5.1.tar.gz)),
    unpack it, and copy its files (`scrcpy`, `scrcpy-server`, `adb`, `scrcpy.png`, `disconnected.png`) into a folder
-   `bin` next to the launchers. Use exactly 5.0.1, as on Windows. `adb` and `scrcpy` may also come from PATH;
+   `bin` next to the launchers. Use exactly 5.1, as on Windows. `adb` and `scrcpy` may also come from PATH;
    `scrcpy-server` has to be in `bin`.
 3. On the phone: enable USB debugging ([how](https://developer.android.com/studio/debug/dev-options)) and plug in the cable.
 4. Run `./RedCast.sh` (viewer) or `./RedCastPlay.sh` (game panel). The first run builds the program, which takes a
@@ -70,13 +71,11 @@ What differs from Windows:
   its own to free the mouse. To choose another key, put your own `--shortcut-mod=...` into *Extra scrcpy options*.
 - RedCast Play keeps its settings in `~/.config/RedCastPlay`.
 
-**Held keys reach the game as short taps (KDE Plasma):** Plasma's on-screen keyboard service (plasma-keyboard) has a
-"hold a key for accented letters" popup. It takes over the keys of any window that asks for text input, and scrcpy
-always asks. A held A, S, D or E then arrives on the phone as a press and an immediate release (keys without accent
-variants, like W, Ctrl, Space and the arrows, are fine). `linux/scrcpy-keyfix/keyfix.patch` makes scrcpy ask for
-text input only when its keyboard mode can use it, and `linux/scrcpy-keyfix/build-scrcpy.sh` builds scrcpy 5.0.1
-with that patch into `bin/` (the script's first lines list what it needs and how to run it in a container). Keep
-*Real keyboard for the game* ticked in RedCast Play: the patch does not cover scrcpy's normal keyboard mode.
+**Held keys reach the game as short taps (KDE Plasma):** that was a scrcpy 5.0.1 problem, and one more reason to
+use 5.1. Plasma's on-screen keyboard service (plasma-keyboard) has a "hold a key for accented letters" popup that
+takes over the keys of any window asking for text input, and scrcpy 5.0.1 always asked. A held A, S, D or E then
+arrived on the phone as a press and an immediate release. scrcpy 5.1 asks for text input only when its keyboard
+mode uses it, so keep *Real keyboard for the game* ticked in RedCast Play: scrcpy's normal keyboard mode still asks.
 
 ## Controls
 

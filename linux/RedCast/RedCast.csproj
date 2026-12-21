@@ -17,7 +17,7 @@
     <NoWarn>$(NoWarn);SYSLIB1054;CA2101</NoWarn>
   </PropertyGroup>
 
-  <!-- scrcpy's server (scrcpy-server from the scrcpy 5.0.1 release) is not part of this project: it belongs in the
+  <!-- scrcpy's server (scrcpy-server from the scrcpy 5.1 release) is not part of this project: it belongs in the
        repo's bin/ folder, and RedCast.sh starts the program with that folder as its dir. -->
 
 </Project>

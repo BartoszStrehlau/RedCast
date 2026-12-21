@@ -18,7 +18,7 @@
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.24" />
   </ItemGroup>
 
-  <!-- The optional custom server (scrcpy-server-redcast, built for scrcpy 5.0.1) is not part of this project: it
+  <!-- The optional custom server (scrcpy-server-redcast, built for scrcpy 5.1) is not part of this project: it
        belongs in the repo's bin/ folder, and RedCastPlay.sh starts the program with that folder as its dir. -->
 
 </Project>
