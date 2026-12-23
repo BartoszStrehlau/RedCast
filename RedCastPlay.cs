@@ -59,8 +59,9 @@ namespace RedCastPlay
 
     public class PhoneEntry
     {
-        public string Serial = "";
+        public string Serial = "";      // adb's name for the connection: differs between cable and Wi-Fi
         public string State = "";       // "device" = ready
+        public string Id = "";          // the phone's own serial number: the same on every connection ("" = not read)
         public string Model = "";
     }
 
@@ -90,8 +91,10 @@ namespace RedCastPlay
             return -1;
         }
 
-        // Two extra marked answers read together with CoolKeys: the nubia cast app ("rc0" alone = asked and not installed) and the maker.
-        public const string KindQuery = "echo @5@$(pm list packages cn.nubia.touping 2>/dev/null; echo rc$?); echo @6@$(getprop ro.product.manufacturer); ";
+        // Three extra marked answers read together with CoolKeys: the nubia cast app ("rc0" alone = asked and not installed), the maker
+        // and the phone's own serial number.
+        public const string KindQuery = "echo @5@$(pm list packages cn.nubia.touping 2>/dev/null; echo rc$?); echo @6@$(getprop ro.product.manufacturer); echo @7@$(getprop ro.serialno); ";
+        public const string IdCommand = "shell getprop ro.serialno";
 
         // Other only when the phone clearly answered "no" to everything: fan key "null", cast app not installed, a maker that is not nubia.
         public static PhoneKind Classify(string fanValue, string castApp, string maker)
@@ -110,14 +113,14 @@ namespace RedCastPlay
         }
 
         // Pure parser of "adb devices -l": one entry per phone, headers and daemon messages are ignored.
-        static readonly Regex DeviceLine = new Regex(@"^(\S+)\s+(device|offline|unauthorized|authorizing|connecting|recovery|sideload|no permissions)\b(.*)$", RegexOptions.CultureInvariant);
+        static readonly Regex DeviceLine = new Regex(@"^(\S+(?: \(\d+\)\S*)?)\s+(device|offline|unauthorized|authorizing|connecting|recovery|sideload|no permissions)\b(.*)$", RegexOptions.CultureInvariant);
         public static List<PhoneEntry> ParseDevices(string text)
         {
             List<PhoneEntry> list = new List<PhoneEntry>();
             foreach (string raw in (text ?? "").Split('\n'))
             {
                 Match m = DeviceLine.Match(raw.Trim());
-                if (!m.Success || !IsSafeSerial(m.Groups[1].Value)) continue;
+                if (!m.Success) continue;
                 PhoneEntry e = new PhoneEntry();
                 e.Serial = m.Groups[1].Value; e.State = m.Groups[2].Value;
                 Match model = Regex.Match(m.Groups[3].Value, @"\bmodel:(\S+)");
@@ -125,6 +128,19 @@ namespace RedCastPlay
                 list.Add(e);
             }
             return list;
+        }
+
+        // One connection per phone: a phone on cable and Wi-Fi at once is listed twice by adb. The cable wins (its name is the phone's own serial).
+        public static List<PhoneEntry> OnePerPhone(List<PhoneEntry> list)
+        {
+            List<PhoneEntry> result = new List<PhoneEntry>();
+            foreach (PhoneEntry e in list)
+            {
+                int i = e.Id.Length == 0 ? -1 : result.FindIndex(delegate(PhoneEntry x) { return x.Id == e.Id; });
+                if (i < 0) result.Add(e);
+                else if (e.Serial == e.Id) result[i] = e;
+            }
+            return result;
         }
 
         public static bool IsSafeSerial(string s)
@@ -603,10 +619,11 @@ namespace RedCastPlay
         readonly BlockingCollection<Action> work = new BlockingCollection<Action>();
         volatile Process scrcpy;            // the one scrcpy this panel started, or null
         string[] remembered;                // originals of the cooling keys Start changed, null = not changed (worker thread only)
-        string rememberedSerial;            // the phone "remembered" belongs to, null = file from an older version (worker thread only)
-        volatile string serial;             // the phone this panel talks to, null = let adb decide (written by the worker thread only)
+        string rememberedId;                // PhoneId() of the phone "remembered" belongs to, null = file from an older version (worker thread only)
+        volatile string serial;             // adb's name for the connection this panel uses, null = let adb decide (written by the worker thread only)
+        string phoneId;                     // the own serial number of the phone behind "serial", null = not read (worker thread only)
         volatile PhoneKind kind = PhoneKind.Unknown;   // of the phone in "serial" (written by the worker thread only)
-        string confSerial;                  // the phone redcast.conf was written to (worker thread only)
+        string confId;                      // PhoneId() of the phone redcast.conf was written to (worker thread only)
         string[] startValues;               // phone values read at the last Start (worker thread only)
         bool confOnPhone;                   // redcast.conf may exist on the phone and must be removed (worker thread only)
         volatile bool closing, statusPending, srvStatusPending, keepGameRun;
@@ -664,7 +681,7 @@ namespace RedCastPlay
                 {
                     string restoreText = File.ReadAllText(restorePath);
                     remembered = Logic.TextToRestore(restoreText);
-                    rememberedSerial = Logic.RestoreSerial(restoreText);
+                    rememberedId = Logic.RestoreSerial(restoreText);
                     if (remembered != null) Log("found cooling values from an unfinished session, restoring");
                     else File.Delete(restorePath);
                 }
@@ -1399,9 +1416,10 @@ namespace RedCastPlay
                 Log("could not read the phone (adb: " + FirstLine(outp) + ")");
                 return Logic.ParseMarked("", Logic.CoolKeys.Length);
             }
-            string[] all = Logic.ParseMarked(outp, Logic.CoolKeys.Length + 2);
+            string[] all = Logic.ParseMarked(outp, Logic.CoolKeys.Length + 3);
             PhoneKind k = Logic.Classify(all[0], all[5], all[6]);
             if (k != PhoneKind.Unknown) kind = k;       // an unclear answer keeps what is already known about this phone
+            if (Logic.IsSafeSerial(all[7])) phoneId = all[7];
             Array.Resize(ref all, Logic.CoolKeys.Length);
             return all;
         }
@@ -1410,7 +1428,12 @@ namespace RedCastPlay
         // One ready phone is taken as it is. With several, ask = true shows the list (false = the user cancelled it).
         bool SelectPhone(bool ask)
         {
-            List<PhoneEntry> ready = Logic.ParseDevices(Adb("devices -l")).FindAll(delegate(PhoneEntry e) { return e.State == "device"; });
+            List<PhoneEntry> ready = ReadyPhones();
+            if (ready.Count > 1)
+            {
+                foreach (PhoneEntry e in ready) ReadId(e);
+                ready = Logic.OnePerPhone(ready);
+            }
             string chosen = ready.Count == 1 ? ready[0].Serial : null;
             if (ready.Count > 1)
             {
@@ -1421,8 +1444,38 @@ namespace RedCastPlay
                 }
                 else Log(ready.Count.ToString(CultureInfo.InvariantCulture) + " phones connected: Start and Pick ask which one to use");
             }
-            if (chosen != serial) { serial = chosen; kind = PhoneKind.Unknown; }
+            if (chosen != serial) { serial = chosen; phoneId = null; kind = PhoneKind.Unknown; }
             return true;
+        }
+
+        List<PhoneEntry> ReadyPhones()
+        {
+            return Logic.ParseDevices(Adb("devices -l")).FindAll(delegate(PhoneEntry e) { return e.State == "device"; });
+        }
+
+        void ReadId(PhoneEntry e)
+        {
+            string id = FirstLine(Adb(Logic.IdCommand, e.Serial));
+            if (Logic.IsSafeSerial(id)) e.Id = id;
+        }
+
+        // Worker thread. The phone in use, the same on cable and Wi-Fi. A phone that does not tell its serial number goes by its connection.
+        string PhoneId()
+        {
+            return phoneId ?? serial;
+        }
+
+        // Worker thread. The connection that reaches this phone now, null = not connected.
+        string FindConnection(string id)
+        {
+            if (id == PhoneId() && FirstLine(Adb("get-state")) == "device") return serial;
+            foreach (PhoneEntry e in ReadyPhones())
+            {
+                if (e.Serial == id) return e.Serial;
+                ReadId(e);
+                if (e.Id == id) return e.Serial;
+            }
+            return null;
         }
 
         // Worker thread; the list itself runs on the UI thread. null = cancelled.
@@ -1459,14 +1512,14 @@ namespace RedCastPlay
         // remembered holds one phone's values at a time: false while another phone's values still wait to be restored.
         bool CanRemember()
         {
-            return remembered == null || rememberedSerial == serial;
+            return remembered == null || rememberedId == PhoneId();
         }
 
         void StartRemembering()
         {
             if (remembered != null) return;
             remembered = new string[Logic.CoolKeys.Length];
-            rememberedSerial = serial;
+            rememberedId = PhoneId();
         }
 
         void RefreshCooling()
@@ -1707,7 +1760,7 @@ namespace RedCastPlay
             {
                 if (remembered == null) { if (File.Exists(restorePath)) File.Delete(restorePath); return; }
                 Directory.CreateDirectory(Path.GetDirectoryName(restorePath));
-                File.WriteAllText(restorePath, (rememberedSerial == null ? "" : "serial=" + rememberedSerial + "\r\n") + Logic.RestoreToText(remembered), new UTF8Encoding(false));
+                File.WriteAllText(restorePath, (rememberedId == null ? "" : "serial=" + rememberedId + "\r\n") + Logic.RestoreToText(remembered), new UTF8Encoding(false));
             }
             catch (Exception ex) { Log("could not save " + restorePath + ": " + ex.Message); }
         }
@@ -1717,14 +1770,20 @@ namespace RedCastPlay
         bool RestoreCooling()
         {
             if (remembered == null) return false;
-            if (rememberedSerial == null)
+            if (rememberedId == null)
             {
                 // A file from before the serial was saved: it can only have come from a RedMagic.
                 if (kind != PhoneKind.RedMagic) { Log("cooling NOT restored yet: connect the RedMagic (kept for a later attempt)"); return false; }
-                rememberedSerial = serial;
+                rememberedId = PhoneId();
+            }
+            string connection = FindConnection(rememberedId);
+            if (connection == null)
+            {
+                Log("cooling NOT restored: the phone it belongs to is not connected (kept for a later attempt)");
+                return false;
             }
             string current = serial;
-            serial = rememberedSerial;
+            serial = connection;
             try { return RestoreRemembered(); }
             finally { serial = current; }
         }
@@ -1732,11 +1791,6 @@ namespace RedCastPlay
         bool RestoreRemembered()
         {
             string[] r = remembered;
-            if (FirstLine(Adb("get-state")) != "device")
-            {
-                Log("cooling NOT restored: the phone it belongs to is not connected (kept for a later attempt)");
-                return false;
-            }
             List<string> failed = new List<string>();
             for (int i = 0; i < r.Length; i++)
             {
@@ -1780,7 +1834,7 @@ namespace RedCastPlay
             string cmd = Logic.BuildConfCommand(Logic.BuildServerConf(o.FanLocked, o.PhonePads, o.Vpad, o.TrigLeft, o.TrigRight,
                 o.Cooler, o.CoolerPower, smart, o.CoolerLevel, o.Perf, o.PerfMode));
             if (cmd == null) { Log("server options NOT written (config text refused)"); return false; }
-            confSerial = serial;
+            confId = PhoneId();
             confOnPhone = true;     // even a failed write may have left the tmp file
             string outp = Adb(cmd).Trim();
             if (outp.Length > 0) { Log("server options NOT written (adb: " + FirstLine(outp) + ")"); return false; }
@@ -1801,8 +1855,9 @@ namespace RedCastPlay
         void RemoveServerConf()
         {
             if (!confOnPhone) return;
-            if (FirstLine(Adb("get-state", confSerial)) != "device") { Log("server options file NOT removed: phone not connected"); return; }
-            string outp = Adb(Logic.ConfRemoveCommand, confSerial).Trim();
+            string connection = FindConnection(confId);
+            if (connection == null) { Log("server options file NOT removed: phone not connected"); return; }
+            string outp = Adb(Logic.ConfRemoveCommand, connection).Trim();
             if (outp.Length > 0) { Log("server options file NOT removed (adb: " + FirstLine(outp) + ")"); return; }
             confOnPhone = false;
         }
@@ -2133,6 +2188,13 @@ namespace RedCastPlay
             check(ph.Count == 3, "device count " + ph.Count);
             check(ph.Count == 3 && ph[0].Serial == "TEST123" && ph[0].State == "device" && ph[0].Model == "Phone One" && ph[1].State == "unauthorized" && ph[1].Model == ""
                 && ph[2].Serial == "192.168.1.5:5555" && ph[2].State == "offline", "device lines");
+            List<PhoneEntry> wifi = Logic.ParseDevices("adb-TEST123-AbCdEf._adb-tls-connect._tcp device model:Phone_One transport_id:3\nadb-TEST123-AbCdEf (2)._adb-tls-connect._tcp device model:Phone_One transport_id:4\n");
+            check(wifi.Count == 2 && wifi[1].Serial == "adb-TEST123-AbCdEf (2)._adb-tls-connect._tcp" && wifi[1].State == "device", "Wi-Fi names, one with a space");
+            wifi[0].Id = "TEST123"; wifi[1].Id = "TEST123"; ph[0].Id = "TEST123";
+            PhoneEntry noId = new PhoneEntry(); noId.Serial = "X1"; PhoneEntry noId2 = new PhoneEntry(); noId2.Serial = "X2";
+            List<PhoneEntry> one = Logic.OnePerPhone(new List<PhoneEntry> { wifi[0], noId, wifi[1], ph[0], noId2 });
+            check(one.Count == 3 && one[0].Serial == "TEST123" && one[1] == noId && one[2] == noId2, "one entry per phone, the cable wins, unknown phones stay");
+            check(Logic.OnePerPhone(new List<PhoneEntry> { wifi[0], wifi[1] }).Count == 1, "one phone, two Wi-Fi connections");
             check(Logic.ParseDevices(null).Count == 0 && Logic.ParseDevices("error: adb timed out after 15 s").Count == 0, "no devices");
 
             // marked output
