@@ -54,6 +54,16 @@ namespace RedCastPlay
         public bool IsSystem;
     }
 
+    // Unknown (nothing read yet, or an unclear answer) is treated like a RedMagic, so a failed read never switches its extras off.
+    public enum PhoneKind { Unknown, RedMagic, Other }
+
+    public class PhoneEntry
+    {
+        public string Serial = "";
+        public string State = "";       // "device" = ready
+        public string Model = "";
+    }
+
     public class ThermalInfo
     {
         public double Skin = double.NaN;
@@ -78,6 +88,59 @@ namespace RedCastPlay
             for (int i = 0; i < CoolKeys.Length; i++)
                 if (CoolKeys[i] == key && CoolTables[i] == table) return i;
             return -1;
+        }
+
+        // Two extra marked answers read together with CoolKeys: the nubia cast app ("rc0" alone = asked and not installed) and the maker.
+        public const string KindQuery = "echo @5@$(pm list packages cn.nubia.touping 2>/dev/null; echo rc$?); echo @6@$(getprop ro.product.manufacturer); ";
+
+        // Other only when the phone clearly answered "no" to everything: fan key "null", cast app not installed, a maker that is not nubia.
+        public static PhoneKind Classify(string fanValue, string castApp, string maker)
+        {
+            string cast = (castApp ?? "").Trim(), m = (maker ?? "").Trim().ToLowerInvariant();
+            if (Has(fanValue) || cast.Contains("package:cn.nubia.touping")) return PhoneKind.RedMagic;
+            bool nubia = m.Contains("nubia") || m.Contains("zte") || m.Contains("redmagic");
+            if ((fanValue ?? "").Trim() == "null" && cast == "rc0" && m.Length > 0 && !nubia) return PhoneKind.Other;
+            return PhoneKind.Unknown;
+        }
+
+        // The RedCast server is built on RedMagic settings: every other phone gets scrcpy's own server.
+        public static bool UseRedCastServer(bool installed, PhoneKind kind)
+        {
+            return installed && kind != PhoneKind.Other;
+        }
+
+        // Pure parser of "adb devices -l": one entry per phone, headers and daemon messages are ignored.
+        static readonly Regex DeviceLine = new Regex(@"^(\S+)\s+(device|offline|unauthorized|authorizing|connecting|recovery|sideload|no permissions)\b(.*)$", RegexOptions.CultureInvariant);
+        public static List<PhoneEntry> ParseDevices(string text)
+        {
+            List<PhoneEntry> list = new List<PhoneEntry>();
+            foreach (string raw in (text ?? "").Split('\n'))
+            {
+                Match m = DeviceLine.Match(raw.Trim());
+                if (!m.Success || !IsSafeSerial(m.Groups[1].Value)) continue;
+                PhoneEntry e = new PhoneEntry();
+                e.Serial = m.Groups[1].Value; e.State = m.Groups[2].Value;
+                Match model = Regex.Match(m.Groups[3].Value, @"\bmodel:(\S+)");
+                if (model.Success) e.Model = model.Groups[1].Value.Replace('_', ' ');
+                list.Add(e);
+            }
+            return list;
+        }
+
+        public static bool IsSafeSerial(string s)
+        {
+            return s != null && Regex.IsMatch(s, "^[A-Za-z0-9._:-]{1,128}$");
+        }
+
+        // The phone restore.txt belongs to, null for a file from before the serial was saved.
+        public static string RestoreSerial(string text)
+        {
+            foreach (string raw in (text ?? "").Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.StartsWith("serial=", StringComparison.Ordinal) && IsSafeSerial(line.Substring(7))) return line.Substring(7);
+            }
+            return null;
         }
 
         // Pure parser of "scrcpy --list-apps": ` - Label   com.pkg` (user app) or ` * Label   com.pkg` (system app).
@@ -540,6 +603,10 @@ namespace RedCastPlay
         readonly BlockingCollection<Action> work = new BlockingCollection<Action>();
         volatile Process scrcpy;            // the one scrcpy this panel started, or null
         string[] remembered;                // originals of the cooling keys Start changed, null = not changed (worker thread only)
+        string rememberedSerial;            // the phone "remembered" belongs to, null = file from an older version (worker thread only)
+        volatile string serial;             // the phone this panel talks to, null = let adb decide (written by the worker thread only)
+        volatile PhoneKind kind = PhoneKind.Unknown;   // of the phone in "serial" (written by the worker thread only)
+        string confSerial;                  // the phone redcast.conf was written to (worker thread only)
         string[] startValues;               // phone values read at the last Start (worker thread only)
         bool confOnPhone;                   // redcast.conf may exist on the phone and must be removed (worker thread only)
         volatile bool closing, statusPending, srvStatusPending, keepGameRun;
@@ -547,6 +614,7 @@ namespace RedCastPlay
         bool closeReady, starting, updatingUi, coolingRead, coolingFailed;
         List<AppEntry> appCache;            // last fetched user apps (UI thread only)
         DateTime appCacheTime = DateTime.MinValue;
+        string appCacheSerial;              // the phone appCache came from (UI thread only)
         readonly int uiThreadId = Thread.CurrentThread.ManagedThreadId;
         readonly List<string> logLines = new List<string>();
 
@@ -594,7 +662,9 @@ namespace RedCastPlay
             {
                 if (File.Exists(restorePath))
                 {
-                    remembered = Logic.TextToRestore(File.ReadAllText(restorePath));
+                    string restoreText = File.ReadAllText(restorePath);
+                    remembered = Logic.TextToRestore(restoreText);
+                    rememberedSerial = Logic.RestoreSerial(restoreText);
                     if (remembered != null) Log("found cooling values from an unfinished session, restoring");
                     else File.Delete(restorePath);
                 }
@@ -611,26 +681,27 @@ namespace RedCastPlay
                 work.Add(delegate
                 {
                     bool scrcpyUp = ProcessRunning("scrcpy");   // detect only, never touched
+                    SelectPhone(false);
+                    string st = FirstLine(Adb("get-state"));
+                    bool ready = st == "device", bad = false;
+                    string[] v = ready ? ReadCooling(out bad) : null;
                     if (remembered != null)
                     {
                         if (scrcpyUp) Log("a scrcpy is still running: cooling restore postponed");
-                        else RestoreCooling();
+                        else if (RestoreCooling() && ready) v = ReadCooling(out bad);
                     }
-                    string st = FirstLine(Adb("get-state"));
-                    if (st == "device")
+                    if (ready)
                     {
                         // Leftover server config from an earlier session (crash): remove it once when no scrcpy is using it.
-                        if (!scrcpyUp && ServerInstalled())
+                        if (!scrcpyUp && Logic.UseRedCastServer(ServerInstalled(), kind))
                         {
                             string rm = Adb(Logic.ConfRemoveCommand).Trim();
                             if (rm.Length > 0) Log("server options file NOT removed (adb: " + FirstLine(rm) + ")");
                         }
-                        bool bad;
-                        string[] v = ReadCooling(out bad);
                         UI(delegate { ApplyCooling(v, true, bad); });
-                        if (!bad) Log("phone found, cooling settings read");
+                        if (!bad) Log(kind == PhoneKind.Other ? "phone found; not a RedMagic, so the RedMagic-only options are off" : "phone found, cooling settings read");
                     }
-                    else Log("no phone ready (adb: " + st + "); cooling controls stay off until a game starts");
+                    else if (st.IndexOf("more than one", StringComparison.Ordinal) < 0) Log("no phone ready (adb: " + st + "); cooling controls stay off until a game starts");
                 });
             };
             FormClosing += OnFormClosing;
@@ -756,7 +827,6 @@ namespace RedCastPlay
             lblTrigLeft.Visible = serverThere; lblTrigRight.Visible = serverThere;
             chkPerf.Visible = serverThere; cmbPerfMode.Visible = serverThere;
             lblNoServer.Visible = !serverThere;
-            grpServer.Enabled = serverThere;
             EventHandler serverChanged = delegate
             {
                 if (updatingUi) return;
@@ -809,7 +879,6 @@ namespace RedCastPlay
             chkCooler.Visible = serverThere; chkCoolerPower.Visible = serverThere; radCoolerSmart.Visible = serverThere;
             radCoolerFixed.Visible = serverThere; numCoolerLevel.Visible = serverThere; lblCoolerNote.Visible = serverThere;
             lblNoCooler.Visible = !serverThere;
-            grpCooler.Enabled = serverThere;
             radCoolerSmart.Checked = true;
             UpdateCoolerEnabled();
             EventHandler coolerChanged = delegate(object sender, EventArgs ev)
@@ -865,6 +934,23 @@ namespace RedCastPlay
             try { return File.Exists(serverPath); } catch { return false; }
         }
 
+        // The RedMagic-only groups. Only whether they can be used follows the phone, never their ticks: SaveSettings() stores the ticks.
+        void UpdatePhoneKindUi()
+        {
+            bool other = kind == PhoneKind.Other;
+            string suffix = other ? " (RedMagic phones only)" : "";
+            grpCool.Text = "Cooling" + suffix;
+            grpServer.Text = "RedCast server" + suffix;
+            grpCooler.Text = "Clip-on cooler" + suffix;
+            SetAvailable(chkFanMax, !other);
+            SetAvailable(chkAuto, !other);
+            bool serverUsable = Logic.UseRedCastServer(ServerInstalled(), kind) && !closing;
+            grpServer.Enabled = serverUsable;
+            grpCooler.Enabled = serverUsable;
+            grpCool.Enabled = !closing;
+            UpdateNote();
+        }
+
         // The fan note is shown only when the fan will stop on lock: no RedCast server, or "keep the fan running" unticked.
         // The two trigger lists are usable only while the trigger checkbox is ticked.
         void UpdateTrigEnabled()
@@ -892,7 +978,7 @@ namespace RedCastPlay
 
         void UpdateNote()
         {
-            lblNote.Visible = !ServerInstalled() || !chkFanLocked.Checked;
+            lblNote.Visible = kind != PhoneKind.Other && (!ServerInstalled() || !chkFanLocked.Checked);
         }
 
         static string SettingsDir()
@@ -1017,6 +1103,7 @@ namespace RedCastPlay
                 cmbPump.SelectedIndex = Array.IndexOf(Logic.PumpSpeeds, v[3].Trim());
                 // The box is the saved preference: only its availability follows the phone, never its tick.
                 SetAvailable(chkBypass, v.Length > Logic.BypassIndex && Logic.Has(v[Logic.BypassIndex]));
+                UpdatePhoneKindUi();
             }
             finally { updatingUi = false; }
         }
@@ -1037,9 +1124,7 @@ namespace RedCastPlay
             txtApp.Enabled = !running && !starting;
             if (closing)
             {
-                grpCool.Enabled = false;
-                grpServer.Enabled = false;
-                grpCooler.Enabled = false;
+                UpdatePhoneKindUi();
                 btnSrvStatus.Enabled = false;
             }
         }
@@ -1112,15 +1197,19 @@ namespace RedCastPlay
         {
             string other = OtherCastRunning();
             if (other != null) { Warn(other + " Only one cast program at a time: close it first."); return; }
+            if (!SelectPhone(true)) { Log("start cancelled: no phone chosen"); return; }
             string st = FirstLine(Adb("get-state"));
             if (st != "device") { Warn("No phone ready over adb (adb says: " + st + "). Connect the phone by USB and allow USB debugging."); return; }
 
-            if (remembered != null) RestoreCooling();   // retry an earlier restore that did not complete
             bool badRead;
             string[] v = ReadCooling(out badRead);
+            // Retry an earlier restore that did not complete; the values it wrote are the ones to remember now.
+            if (remembered != null && RestoreCooling()) v = ReadCooling(out badRead);
             startValues = (string[])v.Clone();
             UI(delegate { ApplyCooling(v, true, badRead); });
-            if (o.AutoCooling || o.ChargeBypass)
+            if (kind == PhoneKind.Other) Log("not a RedMagic phone: cooling, charge bypass and the RedCast server are skipped");
+            else if ((o.AutoCooling || o.ChargeBypass) && !CanRemember()) Log("cooling left alone: another phone's cooling values still wait to be restored");
+            else if (o.AutoCooling || o.ChargeBypass)
             {
                 // Keys Start will change: fan on, liquid cooling on, the fan mode only when "Fan at maximum" is ticked
                 // (all three only with auto cooling), and charge bypass whenever it is ticked.
@@ -1130,7 +1219,7 @@ namespace RedCastPlay
                 change[1] = o.AutoCooling && o.FanMax && CanChange(v[1]);
                 change[Logic.BypassIndex] = o.ChargeBypass && CanChange(v[Logic.BypassIndex]);
                 if (o.ChargeBypass && !change[Logic.BypassIndex]) Log("charge bypass not available on this phone");
-                if (remembered == null) remembered = new string[Logic.CoolKeys.Length];
+                StartRemembering();
                 bool any = false;
                 for (int i = 0; i < change.Length; i++)
                 {
@@ -1151,7 +1240,7 @@ namespace RedCastPlay
             }
             if (closing) { RestoreCooling(); return; }
 
-            if (ServerInstalled())
+            if (Logic.UseRedCastServer(ServerInstalled(), kind))
             {
                 if (o.Cooler) StartCoolerService();     // before the config, so the phone side can reach the cooler service
                 WriteServerConf(o);                     // a failure is logged, the launch goes on
@@ -1260,7 +1349,9 @@ namespace RedCastPlay
             psi.EnvironmentVariables["ADB"] = adbPath;
             if (vsyncEnv != null) psi.EnvironmentVariables["SDL_RENDER_VSYNC"] = vsyncEnv;
             else psi.EnvironmentVariables.Remove("SDL_RENDER_VSYNC");   // do not inherit it from the panel's own environment
-            if (ServerInstalled())
+            SetPhone(psi, serial);
+            if (kind == PhoneKind.Other) psi.EnvironmentVariables.Remove("SCRCPY_SERVER_PATH");   // scrcpy's own server
+            else if (ServerInstalled())
             {
                 psi.EnvironmentVariables["SCRCPY_SERVER_PATH"] = serverPath;
                 Log("using the RedCast server");
@@ -1301,14 +1392,81 @@ namespace RedCastPlay
             string cmd = "shell \"";
             for (int i = 0; i < Logic.CoolKeys.Length; i++)
                 cmd += "echo @" + i + "@$(settings get " + Logic.CoolTables[i] + " " + Logic.CoolKeys[i] + " 2>/dev/null); ";
-            string outp = Adb(cmd + "\"");
+            string outp = Adb(cmd + Logic.KindQuery + "\"");
             failed = outp.TrimStart().StartsWith("error:", StringComparison.Ordinal);
             if (failed)
             {
                 Log("could not read the phone (adb: " + FirstLine(outp) + ")");
                 return Logic.ParseMarked("", Logic.CoolKeys.Length);
             }
-            return Logic.ParseMarked(outp, Logic.CoolKeys.Length);
+            string[] all = Logic.ParseMarked(outp, Logic.CoolKeys.Length + 2);
+            PhoneKind k = Logic.Classify(all[0], all[5], all[6]);
+            if (k != PhoneKind.Unknown) kind = k;       // an unclear answer keeps what is already known about this phone
+            Array.Resize(ref all, Logic.CoolKeys.Length);
+            return all;
+        }
+
+        // Worker thread. Decides which phone the panel talks to; never called while a game from this panel runs.
+        // One ready phone is taken as it is. With several, ask = true shows the list (false = the user cancelled it).
+        bool SelectPhone(bool ask)
+        {
+            List<PhoneEntry> ready = Logic.ParseDevices(Adb("devices -l")).FindAll(delegate(PhoneEntry e) { return e.State == "device"; });
+            string chosen = ready.Count == 1 ? ready[0].Serial : null;
+            if (ready.Count > 1)
+            {
+                if (ask)
+                {
+                    chosen = AskPhone(ready);
+                    if (chosen == null) return false;
+                }
+                else Log(ready.Count.ToString(CultureInfo.InvariantCulture) + " phones connected: Start and Pick ask which one to use");
+            }
+            if (chosen != serial) { serial = chosen; kind = PhoneKind.Unknown; }
+            return true;
+        }
+
+        // Worker thread; the list itself runs on the UI thread. null = cancelled.
+        string AskPhone(List<PhoneEntry> phones)
+        {
+            string chosen = null;
+            try { Invoke((MethodInvoker)delegate { chosen = ShowPhoneDialog(phones); }); }
+            catch (InvalidOperationException) { }       // the window is gone
+            return chosen;
+        }
+
+        // UI thread.
+        string ShowPhoneDialog(List<PhoneEntry> phones)
+        {
+            if (closing || IsDisposed) return null;
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Which phone?";
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false; dlg.MinimizeBox = false; dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(300, 170);
+                ListBox lb = new ListBox(); lb.SetBounds(10, 10, 280, 110); lb.IntegralHeight = false; dlg.Controls.Add(lb);
+                foreach (PhoneEntry e in phones) lb.Items.Add((e.Model.Length > 0 ? e.Model : "phone") + "  (" + e.Serial + ")");
+                lb.SelectedIndex = Math.Max(0, phones.FindIndex(delegate(PhoneEntry e) { return e.Serial == serial; }));
+                Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(134, 132, 75, 27); ok.DialogResult = DialogResult.OK; dlg.Controls.Add(ok);
+                Button cancel = new Button(); cancel.Text = "Cancel"; cancel.SetBounds(215, 132, 75, 27); cancel.DialogResult = DialogResult.Cancel; dlg.Controls.Add(cancel);
+                dlg.AcceptButton = ok; dlg.CancelButton = cancel;
+                lb.DoubleClick += delegate { if (lb.SelectedIndex >= 0) dlg.DialogResult = DialogResult.OK; };
+                return dlg.ShowDialog(this) == DialogResult.OK && lb.SelectedIndex >= 0 ? phones[lb.SelectedIndex].Serial : null;
+            }
+        }
+
+        // remembered holds one phone's values at a time: false while another phone's values still wait to be restored.
+        bool CanRemember()
+        {
+            return remembered == null || rememberedSerial == serial;
+        }
+
+        void StartRemembering()
+        {
+            if (remembered != null) return;
+            remembered = new string[Logic.CoolKeys.Length];
+            rememberedSerial = serial;
         }
 
         void RefreshCooling()
@@ -1360,7 +1518,8 @@ namespace RedCastPlay
             int idx = Logic.BypassIndex;
             if (IsRunning() && startValues != null && CanChange(startValues[idx]))
             {
-                if (remembered == null) remembered = new string[Logic.CoolKeys.Length];
+                if (!CanRemember()) { Log("charge bypass left alone: another phone's values still wait to be restored"); return; }
+                StartRemembering();
                 if (remembered[idx] == null) remembered[idx] = startValues[idx].Trim();
                 SaveRestoreFile();
             }
@@ -1374,30 +1533,42 @@ namespace RedCastPlay
             try
             {
                 if (picking || starting || closing || IsRunning()) return;
-                if (appCache != null && (DateTime.UtcNow - appCacheTime).TotalMinutes < 5) { ShowPickDialog(appCache); return; }
-                StartFetch(delegate(List<AppEntry> r) { if (r != null) ShowPickDialog(r); });
+                StartFetch(true, delegate(List<AppEntry> r) { if (r != null) ShowPickDialog(r); });
             }
             catch (Exception ex) { Log("pick: " + ex.Message); }
         }
 
         // UI thread. Queues one fetch on the worker; done(list or null) runs on the UI thread afterwards.
-        void StartFetch(Action<List<AppEntry>> done)
+        // choosePhone = from the Pick button: asks which phone when several are connected, and may answer from the last list.
+        void StartFetch(bool choosePhone, Action<List<AppEntry>> done)
         {
+            List<AppEntry> cached = choosePhone && (DateTime.UtcNow - appCacheTime).TotalMinutes < 5 ? appCache : null;
+            string cachedSerial = appCacheSerial;
             picking = true;
             SetRunningUi();
             Log("reading the app list from the phone...");
             work.Add(delegate
             {
                 List<AppEntry> r = null;
-                try { r = FetchApps(); }
+                bool fromCache = false;
+                try
+                {
+                    if (choosePhone && !SelectPhone(true)) Log("app list not read: no phone chosen");
+                    else
+                    {
+                        fromCache = cached != null && serial != null && serial == cachedSerial;
+                        r = fromCache ? cached : FetchApps();
+                    }
+                }
                 catch (Exception ex) { Log("app list: " + ex.Message); }
+                string from = serial;
                 UI(delegate
                 {
                     picking = false;
                     SetRunningUi();
                     try
                     {
-                        if (r != null) { appCache = r; appCacheTime = DateTime.UtcNow; }
+                        if (r != null && !fromCache) { appCache = r; appCacheTime = DateTime.UtcNow; appCacheSerial = from; }
                         if (done != null && !closing) done(r);
                     }
                     catch (Exception ex) { Log("pick: " + ex.Message); }
@@ -1438,6 +1609,7 @@ namespace RedCastPlay
                     psi.StandardOutputEncoding = Encoding.UTF8; psi.StandardErrorEncoding = Encoding.UTF8;
                     psi.WorkingDirectory = dir;
                     psi.EnvironmentVariables["ADB"] = adbPath;
+                    SetPhone(psi, serial);
                     psi.EnvironmentVariables.Remove("SCRCPY_SERVER_PATH");   // the stock server is used for this call
                     StringBuilder sb = new StringBuilder();
                     object sbLock = new object();
@@ -1505,7 +1677,7 @@ namespace RedCastPlay
                     {
                         if (picking || closing) return;
                         refresh.Enabled = false;
-                        StartFetch(delegate(List<AppEntry> r)
+                        StartFetch(false, delegate(List<AppEntry> r)
                         {
                             if (dlg.IsDisposed) return;
                             refresh.Enabled = true;
@@ -1535,20 +1707,35 @@ namespace RedCastPlay
             {
                 if (remembered == null) { if (File.Exists(restorePath)) File.Delete(restorePath); return; }
                 Directory.CreateDirectory(Path.GetDirectoryName(restorePath));
-                File.WriteAllText(restorePath, Logic.RestoreToText(remembered), new UTF8Encoding(false));
+                File.WriteAllText(restorePath, (rememberedSerial == null ? "" : "serial=" + rememberedSerial + "\r\n") + Logic.RestoreToText(remembered), new UTF8Encoding(false));
             }
             catch (Exception ex) { Log("could not save " + restorePath + ": " + ex.Message); }
         }
 
-        // Worker thread. The remembered values are cleared only when every write went through.
-        void RestoreCooling()
+        // Worker thread. The remembered values are cleared only when every write went through; true = done.
+        // They go back only to the phone they came from, whichever phone the panel is using now.
+        bool RestoreCooling()
+        {
+            if (remembered == null) return false;
+            if (rememberedSerial == null)
+            {
+                // A file from before the serial was saved: it can only have come from a RedMagic.
+                if (kind != PhoneKind.RedMagic) { Log("cooling NOT restored yet: connect the RedMagic (kept for a later attempt)"); return false; }
+                rememberedSerial = serial;
+            }
+            string current = serial;
+            serial = rememberedSerial;
+            try { return RestoreRemembered(); }
+            finally { serial = current; }
+        }
+
+        bool RestoreRemembered()
         {
             string[] r = remembered;
-            if (r == null) return;
             if (FirstLine(Adb("get-state")) != "device")
             {
-                Log("cooling NOT restored: phone not connected");
-                return;
+                Log("cooling NOT restored: the phone it belongs to is not connected (kept for a later attempt)");
+                return false;
             }
             List<string> failed = new List<string>();
             for (int i = 0; i < r.Length; i++)
@@ -1562,8 +1749,10 @@ namespace RedCastPlay
                 remembered = null;
                 SaveRestoreFile();
                 Log("cooling restored");
+                return true;
             }
-            else Log("cooling NOT restored, failed: " + string.Join(", ", failed.ToArray()) + " (kept for a later attempt)");
+            Log("cooling NOT restored, failed: " + string.Join(", ", failed.ToArray()) + " (kept for a later attempt)");
+            return false;
         }
 
         // Worker thread. "Fan at maximum" changed while a game from this panel runs: write it and remember the original once.
@@ -1571,7 +1760,8 @@ namespace RedCastPlay
         {
             if (!IsRunning() || startValues == null) return;
             if (!CanChange(startValues[1])) { Log("fan mode not available on this phone"); return; }
-            if (remembered == null) remembered = new string[Logic.CoolKeys.Length];
+            if (!CanRemember()) { Log("fan mode left alone: another phone's values still wait to be restored"); return; }
+            StartRemembering();
             if (remembered[1] == null) remembered[1] = startValues[1].Trim();
             SaveRestoreFile();
             Put(1, on ? "0" : "1", on ? "fan at maximum" : "fan smart");
@@ -1581,6 +1771,7 @@ namespace RedCastPlay
         // True when the write went through (the command prints nothing on success; any output, including "error: ...", is a failure).
         bool WriteServerConf(PlayOptions o)
         {
+            if (kind == PhoneKind.Other) return false;
             bool smart = o.CoolerMode != "fixed";
             Log("server options: fan while locked " + (o.FanLocked ? "ON" : "OFF") + ", phone controllers " + (o.PhonePads ? "ON" : "OFF")
                 + ", triggers " + (o.Vpad ? "ON (left " + Logic.SafeTrigger(o.TrigLeft) + ", right " + Logic.SafeTrigger(o.TrigRight) + ")" : "OFF")
@@ -1589,6 +1780,7 @@ namespace RedCastPlay
             string cmd = Logic.BuildConfCommand(Logic.BuildServerConf(o.FanLocked, o.PhonePads, o.Vpad, o.TrigLeft, o.TrigRight,
                 o.Cooler, o.CoolerPower, smart, o.CoolerLevel, o.Perf, o.PerfMode));
             if (cmd == null) { Log("server options NOT written (config text refused)"); return false; }
+            confSerial = serial;
             confOnPhone = true;     // even a failed write may have left the tmp file
             string outp = Adb(cmd).Trim();
             if (outp.Length > 0) { Log("server options NOT written (adb: " + FirstLine(outp) + ")"); return false; }
@@ -1598,6 +1790,7 @@ namespace RedCastPlay
         // Worker thread. Fixed command, no user text. Errors are logged and never stop the caller.
         void StartCoolerService()
         {
+            if (kind == PhoneKind.Other) return;
             Log("cooler: asked the cooler app to keep its control service running");
             string outp = Adb(Logic.CoolerServiceCommand).Trim();
             if (outp.StartsWith("error", StringComparison.OrdinalIgnoreCase))
@@ -1608,8 +1801,8 @@ namespace RedCastPlay
         void RemoveServerConf()
         {
             if (!confOnPhone) return;
-            if (FirstLine(Adb("get-state")) != "device") { Log("server options file NOT removed: phone not connected"); return; }
-            string outp = Adb(Logic.ConfRemoveCommand).Trim();
+            if (FirstLine(Adb("get-state", confSerial)) != "device") { Log("server options file NOT removed: phone not connected"); return; }
+            string outp = Adb(Logic.ConfRemoveCommand, confSerial).Trim();
             if (outp.Length > 0) { Log("server options file NOT removed (adb: " + FirstLine(outp) + ")"); return; }
             confOnPhone = false;
         }
@@ -1709,8 +1902,16 @@ namespace RedCastPlay
             }
         }
 
+        // adb and scrcpy both take the phone from ANDROID_SERIAL. null leaves the choice to them.
+        static void SetPhone(ProcessStartInfo psi, string phoneSerial)
+        {
+            if (phoneSerial != null) psi.EnvironmentVariables["ANDROID_SERIAL"] = phoneSerial;
+        }
+
+        string Adb(string arguments) { return Adb(arguments, serial); }
+
         // The one adb helper: no console window, output captured, never two at once.
-        string Adb(string arguments)
+        string Adb(string arguments, string phoneSerial)
         {
             lock (adbLock)
             {
@@ -1723,6 +1924,7 @@ namespace RedCastPlay
                     psi.UseShellExecute = false; psi.CreateNoWindow = true;
                     psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
                     psi.RedirectStandardInput = true;
+                    SetPhone(psi, phoneSerial);
                     psi.WorkingDirectory = dir;
                     p = Process.Start(psi);
                     try { p.StandardInput.Close(); } catch { }
@@ -1910,6 +2112,28 @@ namespace RedCastPlay
             check(rem3 != null && rem3[0] == "1" && rem3[1] == null && rem3[2] == null && rem3[3] == null, "restore file drops null and empty values");
             check(Logic.TextToRestore("fan_state_of_mode=null\nliquid_cooling_main_switch=\n") == null, "restore file with only null/empty entries is empty");
             check(Logic.IsSafeValue("fast") && Logic.IsSafeValue("-2") && !Logic.IsSafeValue("1; reboot") && !Logic.IsSafeValue(""), "safe values");
+
+            // which phone the restore file belongs to (made-up serials)
+            string serialText = "serial=TEST123\r\n" + Logic.RestoreToText(rem);
+            check(Logic.RestoreSerial(serialText) == "TEST123" && Logic.TextToRestore(serialText)[0] == "100", "restore file with a serial");
+            check(Logic.RestoreSerial(Logic.RestoreToText(rem)) == null && Logic.RestoreSerial("") == null && Logic.RestoreSerial("serial=a b\n") == null, "restore file without a usable serial");
+
+            // phone kind: Other only on a clear "no" to everything
+            check(Logic.Classify("null", "rc0", "realme") == PhoneKind.Other, "ordinary phone");
+            check(Logic.Classify("0", "rc0", "nubia") == PhoneKind.RedMagic && Logic.Classify("null", "package:cn.nubia.touping rc0", "nubia") == PhoneKind.RedMagic, "RedMagic by fan key or cast app");
+            check(Logic.Classify("null", "rc0", "nubia") == PhoneKind.Unknown && Logic.Classify("null", "rc0", "ZTE") == PhoneKind.Unknown, "nubia without either stays unknown");
+            check(Logic.Classify("", "", "") == PhoneKind.Unknown && Logic.Classify(null, null, null) == PhoneKind.Unknown && Logic.Classify("", "rc0", "realme") == PhoneKind.Unknown
+                && Logic.Classify("null", "rc1", "realme") == PhoneKind.Unknown && Logic.Classify("null", "", "realme") == PhoneKind.Unknown && Logic.Classify("null", "rc0", "") == PhoneKind.Unknown, "missing answers stay unknown");
+            check(Logic.UseRedCastServer(true, PhoneKind.RedMagic) && Logic.UseRedCastServer(true, PhoneKind.Unknown) && !Logic.UseRedCastServer(true, PhoneKind.Other)
+                && !Logic.UseRedCastServer(false, PhoneKind.RedMagic), "RedCast server choice");
+
+            // adb devices -l
+            List<PhoneEntry> ph = Logic.ParseDevices("* daemon not running; starting now at tcp:5037\r\n* daemon started successfully\r\nList of devices attached\r\n"
+                + "TEST123                device product:P1 model:Phone_One device:D1 transport_id:1\r\nTEST456  unauthorized transport_id:2\r\n192.168.1.5:5555 offline\r\nerror: something else\r\n\r\n");
+            check(ph.Count == 3, "device count " + ph.Count);
+            check(ph.Count == 3 && ph[0].Serial == "TEST123" && ph[0].State == "device" && ph[0].Model == "Phone One" && ph[1].State == "unauthorized" && ph[1].Model == ""
+                && ph[2].Serial == "192.168.1.5:5555" && ph[2].State == "offline", "device lines");
+            check(Logic.ParseDevices(null).Count == 0 && Logic.ParseDevices("error: adb timed out after 15 s").Count == 0, "no devices");
 
             // marked output
             string[] m = Logic.ParseMarked("@0@1\r\n@1@null\r\n@3@fast\r\njunk\n", 4);

@@ -18,6 +18,26 @@ without SmartCast's lag.
   with a clear message if the phone's video does not match the known format (packet header, H.264 start codes,
   setup packet first, pictures that decode) or warns if the phone's 2-second heartbeat never arrives.
 
+## Which phones
+
+| | RedMagic / nubia | Other Android phones |
+|---|---|---|
+| `RedCast.bat` (viewer) | yes | no: it needs the nubia cast app |
+| `RedCastPlay.bat` (starts a game through scrcpy) | yes | yes, on Windows (see below) |
+
+On other phones RedCast Play uses scrcpy's own server and leaves the phone's settings alone. Everything that is not
+RedMagic-specific works the same: app list, resolution, frame rate, bitrate, fullscreen, real mouse and keyboard,
+PC gamepad, keeping the game open. *Cooling*, *RedCast server* and *Clip-on cooler* are greyed out.
+
+- Tried with an OPPO CPH2603 and a realme 14 Pro 5G (both Android 16): the separate game screen works on both, and
+  Warframe was played on the realme with the real mouse. Long sessions are untested; reports welcome.
+- With several phones connected, *Start* and *Pick...* ask which one to use.
+- If a game feels laggy, lower the resolution **in the game's own settings** first. On the realme that took Warframe
+  from about 34 to 60 frames per second.
+- Some games close when they are moved to the separate screen while already running (Warframe on the realme does).
+  Close the game on the phone first, then press *Start*.
+- The Linux version of RedCast Play does not have these changes yet.
+
 Not affiliated with or endorsed by nubia, ZTE or the scrcpy project. RedMagic, REDMAGIC and nubia are trademarks
 of their owners; they are named here only to say which phones this works with.
 
