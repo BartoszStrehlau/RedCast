@@ -251,6 +251,9 @@ public final class RedCast {
                 rc.thread = t;
                 instance = rc;
                 t.start();
+                if (conf) {
+                    StopHold.start(); // a controller connected to the phone can stop the session (Create + Options held)
+                }
             }
         } catch (Throwable t) {
             safeLog("start failed", t);
@@ -259,6 +262,7 @@ public final class RedCast {
 
     /** Called on the server's shutdown path. Idempotent, never throws. */
     public static void stop() {
+        StopHold.stop();
         try {
             RedCast rc;
             synchronized (STATIC_LOCK) {
