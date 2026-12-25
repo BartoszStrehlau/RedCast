@@ -10,11 +10,12 @@ scrcpy is
 and is licensed under the Apache License, Version 2.0. A copy of that license
 is in LICENSE-scrcpy in this folder.
 
-Three files in src/ are scrcpy v5.1 files with changes:
+Four files in src/ are scrcpy v5.1 files with changes:
 
   src/com/genymobile/scrcpy/Server.java
   src/com/genymobile/scrcpy/CleanUp.java
   src/com/genymobile/scrcpy/video/NewDisplayCapture.java
+  src/com/genymobile/scrcpy/audio/AudioPlaybackCapture.java
 
 Every changed line in them ends with the comment "// redcast": the calls into
 the com.genymobile.scrcpy.redcast package. Each file also has a first line

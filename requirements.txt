@@ -70,7 +70,7 @@ PHONE
 - RedMagic / nubia phone with the nubia cast app (cn.nubia.touping).
   Built against cast app 16.2.17 on a RedMagic 11 Pro (NX809J, Android 16,
   RedMagic OS 11.5). Other models untested.
-  RedCast Play on Windows also works with other Android phones: see README.md, "Which phones".
+  RedCast Play also works with other Android phones: see README.md, "Which phones".
 - USB debugging on, phone plugged in by cable. How to turn it on:
     https://developer.android.com/studio/debug/dev-options
 - Do NOT run SmartCast Studio at the same time.

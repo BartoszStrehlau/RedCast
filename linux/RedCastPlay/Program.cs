@@ -13,6 +13,8 @@ namespace RedCastPlay
     public class App : Application
     {
         internal static string Dir, AdbPath, ScrcpyPath;
+        internal static string AppFromArg;      // --app <name>: the game for this run, null = the saved one
+        internal static bool AutoStart;         // --start: press Start by itself and close when the game ends
         internal static List<string> Unknown = new List<string>();
 
         public override void Initialize()
@@ -44,6 +46,8 @@ namespace RedCastPlay
                     return fails == 0 ? 0 : 1;
                 }
                 if (args[i] == "--dir" && i + 1 < args.Length) dir = args[++i];
+                else if (args[i] == "--app" && i + 1 < args.Length) App.AppFromArg = args[++i];
+                else if (args[i] == "--start") App.AutoStart = true;
                 else if (!string.IsNullOrEmpty(args[i])) App.Unknown.Add(args[i]);
             }
             try { dir = Path.GetFullPath(dir.Trim().Trim('"')); }
