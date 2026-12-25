@@ -1386,7 +1386,7 @@ public static class Program
         Console.WriteLine("    Phone: " + v[0] + " " + v[1] + ", Android " + v[2] + " (API " + v[3] + "), build " + v[4]);
         Console.WriteLine("    Cast app " + ver(v[5]) + ", game assistant " + ver(v[6]) + ", touchpad app " + (has(v[7]) ? "yes" : "no"));
         if (!has(v[5]))
-            throw new Exception("This phone has no nubia cast app (cn.nubia.touping). The viewer only works with RedMagic / nubia phones that have the wired PC cast.");
+            throw new Exception("This phone has no nubia cast app (cn.nubia.touping). The viewer only works with RedMagic / nubia phones that have the wired PC cast. Use RedCast Play (RedCastPlay.sh) for this phone.");
         castAppVersion = ver(v[5]);
         if (!castAppVersion.StartsWith(TestedCastApp))
             Console.WriteLine("    Note: this cast app version was not tested (tested: " + TestedCastApp + "). If the picture or input fails, the viewer says so; please report it.");

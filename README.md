@@ -23,7 +23,7 @@ without SmartCast's lag.
 | | RedMagic / nubia | Other Android phones |
 |---|---|---|
 | `RedCast.bat` (viewer) | yes | no: it needs the nubia cast app |
-| `RedCastPlay.bat` (starts a game through scrcpy) | yes | yes, on Windows (see below) |
+| `RedCastPlay.bat` / `RedCastPlay.sh` (starts a game through scrcpy) | yes | yes (see below) |
 
 On other phones RedCast Play uses scrcpy's own server and leaves the phone's settings alone. Everything that is not
 RedMagic-specific works the same: app list, resolution, frame rate, bitrate, fullscreen, real mouse and keyboard,
@@ -38,7 +38,9 @@ PC gamepad, keeping the game open. *Cooling*, *RedCast server* and *Clip-on cool
   from about 34 to 60 frames per second.
 - Some games close when they are moved to the separate screen while already running (Warframe on the realme does).
   Close the game on the phone first, then press *Start*.
-- The Linux version of RedCast Play does not have these changes yet: see [To do](#to-do).
+- On Linux the same code has only been run with one RedMagic 11 Pro so far: as itself, and shown to the panel as an
+  ordinary second phone through a test stand-in for adb (the panel then wrote no settings to it, used scrcpy's own
+  server, and "Which phone?" opened). No phone of another brand and no Wi-Fi connection has been tried on Linux yet.
 
 Not affiliated with or endorsed by nubia, ZTE or the scrcpy project. RedMagic, REDMAGIC and nubia are trademarks
 of their owners; they are named here only to say which phones this works with.
@@ -92,6 +94,10 @@ What differs from Windows:
   Left Alt is a playing key in many games, and scrcpy's default Left Alt+Q quits it mid-game. Tap the Windows key on
   its own to free the mouse. To choose another key, put your own `--shortcut-mod=...` into *Extra scrcpy options*.
 - RedCast Play keeps its settings in `~/.config/RedCastPlay`.
+- RedCast Play (Linux) has a **Fix invisible phone menus** button, the same fix as the viewer's *Phone > Fix stuck
+  power menu / invisible Game Cube*: it restarts the phone's system UI. When a game stops, the panel checks for that
+  phone fault by itself and offers the fix. RedMagic phones only; on other phones it does nothing. The Windows
+  RedCast Play does not have this yet.
 
 RedCast Play's *RedCast server* options and its clip-on cooler panel need the optional `bin/scrcpy-server-redcast`
 (Windows and Linux). Its source and build steps are in [server/](server/README.md).
@@ -189,39 +195,7 @@ through `adb shell settings`.
 
 ## To do
 
-### 1. Bring the Linux version of RedCast Play up to date
-
-The Windows version got two changes that `linux/` does not have yet. Port them; the Windows code is the reference:
-
-- `53a9f48` ordinary Android phones: `git show 53a9f48 -- RedCastPlay.cs RedCast.cs`
-- `be7c040` the same phone by cable and over Wi-Fi: `git show be7c040 -- RedCastPlay.cs`
-
-`be7c040` replaces parts of `53a9f48`, so port the end result in `RedCastPlay.cs`, not one commit after the other.
-
-- [ ] `linux/RedCastPlay/Logic.cs`: `PhoneKind`, `PhoneEntry`, `KindQuery`, `IdCommand`, `Classify`, `UseRedCastServer`,
-      `ParseDevices`, `OnePerPhone`, `IsSafeSerial`, `RestoreSerial`.
-- [ ] `linux/RedCastPlay/PlayWindow.cs`: `SelectPhone`, `ReadyPhones`, `ReadId`, `PhoneId`, `FindConnection`, `CanRemember`,
-      `StartRemembering`, `RestoreCooling`, `UpdatePhoneKindUi`, and `ANDROID_SERIAL` for every adb and scrcpy start
-      (`Adb()`, `LaunchScrcpy()`, the `--list-apps` helper).
-- [ ] `linux/RedCastPlay/Dialogs.cs`: the "Which phone?" list.
-- [ ] `linux/RedCastPlay/SelfTests.cs`: the matching checks from `SelfTest()` in `RedCastPlay.cs`.
-- [ ] `linux/RedCast/RedCast.cs`: the refusal for phones without the nubia cast app points to RedCast Play (`RedCastPlay.sh`).
-- [ ] This README: update *Which phones* once it works.
-
-Rules to keep:
-
-- A phone counts as "other" only when it clearly answers no to everything. A failed or unclear read keeps the RedMagic behaviour.
-- Never change a tick because of the phone: the ticks are what gets saved. Only grey the controls out, with the reason.
-- On other phones write no RedMagic settings and no `redcast.conf`, and use scrcpy's own server. On Linux, set
-  `SCRCPY_SERVER_PATH` to the stock server the way the `--list-apps` helper does, because `scrcpy` may come from PATH.
-- Cooling values go back only to the phone they came from, known by its own serial number (`ro.serialno`), not by adb's name.
-- Keep what is different on Linux on purpose, such as `--shortcut-mod=lsuper`.
-
-Check before calling it done: `./RedCastPlay.sh --self-test`; Start and Stop on a RedMagic (cooling on, then back; server
-options work); Start and Stop on another phone (its settings unchanged). Liquid cooling in the phone's automatic mode
-(`100`) goes back as `0`; that is intended.
-
-### 2. Tests still open, on Windows and Linux
+Tests still open, on Windows and Linux:
 
 - [ ] Two different real phones at once: *Start* and *Pick...* show "Which phone?" and use the chosen one. So far only
       tested with simulated phones.
@@ -229,3 +203,7 @@ options work); Start and Stop on another phone (its settings unchanged). Liquid 
       bitrate did not help.
 - [ ] More brands: Samsung, Pixel or Xiaomi. OPPO and realme are closely related.
 - [ ] Long sessions and sound on phones that are not a RedMagic.
+- [ ] Linux: a real phone that is not a RedMagic, and the same phone on cable and Wi-Fi at once. So far only run with a
+      RedMagic shown to the panel as a second, ordinary phone.
+- [ ] Linux: *Cancel* in "Which phone?", and *Stop* on a phone that is not a RedMagic (so far that session was ended
+      by closing the game window).

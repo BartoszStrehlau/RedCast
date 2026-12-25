@@ -117,6 +117,10 @@ namespace RedCastPlay
 
             // restore rule
             check(Logic.RestoreValue("100") == "0" && Logic.RestoreValue("-100") == "0", "restore 100/-100 -> 0");
+            check(Logic.OverlaysHidden("x\n  Layer OneHanded:26:31#74 isHiddenByPolicy = true flags=1\nDisplay 0\n"), "overlay layer hidden is found");
+            check(!Logic.OverlaysHidden("x\n  Layer OneHanded:26:31#74 isHiddenByPolicy = false\n  Layer Other#1 isHiddenByPolicy = true\n"), "overlay layer visible: another hidden layer does not count");
+            check(!Logic.OverlaysHidden("Layer Other#1 isHiddenByPolicy = true\n") && !Logic.OverlaysHidden("") && !Logic.OverlaysHidden(null), "no overlay layer (another phone, empty answer): not hidden");
+            check(Logic.OverlaysHidden("Layer OneHanded:26:31 isHiddenByPolicy = true"), "overlay layer on the last line without a line end");
             check(Logic.RestoreValue("1") == "1" && Logic.RestoreValue("0") == "0" && Logic.RestoreValue("-2") == "-2" && Logic.RestoreValue("fast") == "fast", "restore keeps other values");
             check(Logic.RestoreValueFor("fan_state_of_manual", "100") == "0" && Logic.RestoreValueFor("fan_state_of_manual", "-100") == "0"
                 && Logic.RestoreValueFor("liquid_cooling_main_switch", "100") == "0" && Logic.RestoreValueFor("liquid_cooling_main_switch", "-100") == "0", "100/-100 -> 0 for fan and liquid switch");
@@ -131,6 +135,36 @@ namespace RedCastPlay
             check(rem3 != null && rem3[0] == "1" && rem3[1] == null && rem3[2] == null && rem3[3] == null, "restore file drops null and empty values");
             check(Logic.TextToRestore("fan_state_of_mode=null\nliquid_cooling_main_switch=\n") == null, "restore file with only null/empty entries is empty");
             check(Logic.IsSafeValue("fast") && Logic.IsSafeValue("-2") && !Logic.IsSafeValue("1; reboot") && !Logic.IsSafeValue(""), "safe values");
+
+            // which phone the restore file belongs to (made-up serials)
+            string serialText = "serial=TEST123\n" + Logic.RestoreToText(rem);
+            check(Logic.RestoreSerial(serialText) == "TEST123" && Logic.TextToRestore(serialText)[0] == "100", "restore file with a serial");
+            check(Logic.RestoreSerial("serial=TEST123\r\n" + Logic.RestoreToText(rem)) == "TEST123", "restore file with a serial, Windows line ends");
+            check(Logic.RestoreSerial(Logic.RestoreToText(rem)) == null && Logic.RestoreSerial("") == null && Logic.RestoreSerial("serial=a b\n") == null, "restore file without a usable serial");
+
+            // phone kind: Other only on a clear "no" to everything
+            check(Logic.Classify("null", "rc0", "realme") == PhoneKind.Other, "ordinary phone");
+            check(Logic.Classify("0", "rc0", "nubia") == PhoneKind.RedMagic && Logic.Classify("null", "package:cn.nubia.touping rc0", "nubia") == PhoneKind.RedMagic, "RedMagic by fan key or cast app");
+            check(Logic.Classify("null", "rc0", "nubia") == PhoneKind.Unknown && Logic.Classify("null", "rc0", "ZTE") == PhoneKind.Unknown, "nubia without either stays unknown");
+            check(Logic.Classify("", "", "") == PhoneKind.Unknown && Logic.Classify(null, null, null) == PhoneKind.Unknown && Logic.Classify("", "rc0", "realme") == PhoneKind.Unknown
+                && Logic.Classify("null", "rc1", "realme") == PhoneKind.Unknown && Logic.Classify("null", "", "realme") == PhoneKind.Unknown && Logic.Classify("null", "rc0", "") == PhoneKind.Unknown, "missing answers stay unknown");
+            check(Logic.UseRedCastServer(true, PhoneKind.RedMagic) && Logic.UseRedCastServer(true, PhoneKind.Unknown) && !Logic.UseRedCastServer(true, PhoneKind.Other)
+                && !Logic.UseRedCastServer(false, PhoneKind.RedMagic), "RedCast server choice");
+
+            // adb devices -l
+            List<PhoneEntry> ph = Logic.ParseDevices("* daemon not running; starting now at tcp:5037\r\n* daemon started successfully\r\nList of devices attached\r\n"
+                + "TEST123                device product:P1 model:Phone_One device:D1 transport_id:1\r\nTEST456  unauthorized transport_id:2\r\n192.168.1.5:5555 offline\r\nerror: something else\r\n\r\n");
+            check(ph.Count == 3, "device count " + ph.Count);
+            check(ph.Count == 3 && ph[0].Serial == "TEST123" && ph[0].State == "device" && ph[0].Model == "Phone One" && ph[1].State == "unauthorized" && ph[1].Model == ""
+                && ph[2].Serial == "192.168.1.5:5555" && ph[2].State == "offline", "device lines");
+            List<PhoneEntry> wifi = Logic.ParseDevices("adb-TEST123-AbCdEf._adb-tls-connect._tcp device model:Phone_One transport_id:3\nadb-TEST123-AbCdEf (2)._adb-tls-connect._tcp device model:Phone_One transport_id:4\n");
+            check(wifi.Count == 2 && wifi[1].Serial == "adb-TEST123-AbCdEf (2)._adb-tls-connect._tcp" && wifi[1].State == "device", "Wi-Fi names, one with a space");
+            wifi[0].Id = "TEST123"; wifi[1].Id = "TEST123"; ph[0].Id = "TEST123";
+            PhoneEntry noId = new PhoneEntry(); noId.Serial = "X1"; PhoneEntry noId2 = new PhoneEntry(); noId2.Serial = "X2";
+            List<PhoneEntry> one = Logic.OnePerPhone(new List<PhoneEntry> { wifi[0], noId, wifi[1], ph[0], noId2 });
+            check(one.Count == 3 && one[0].Serial == "TEST123" && one[1] == noId && one[2] == noId2, "one entry per phone, the cable wins, unknown phones stay");
+            check(Logic.OnePerPhone(new List<PhoneEntry> { wifi[0], wifi[1] }).Count == 1, "one phone, two Wi-Fi connections");
+            check(Logic.ParseDevices(null).Count == 0 && Logic.ParseDevices("error: adb timed out after 15 s").Count == 0, "no devices");
 
             // marked output
             string[] m = Logic.ParseMarked("@0@1\r\n@1@null\r\n@3@fast\r\njunk\n", 4);

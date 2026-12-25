@@ -45,6 +45,17 @@ namespace RedCastPlay
         public bool IsSystem;
     }
 
+    // Unknown (nothing read yet, or an unclear answer) is treated like a RedMagic, so a failed read never switches its extras off.
+    public enum PhoneKind { Unknown, RedMagic, Other }
+
+    public class PhoneEntry
+    {
+        public string Serial = "";      // adb's name for the connection: differs between cable and Wi-Fi
+        public string State = "";       // "device" = ready
+        public string Id = "";          // the phone's own serial number: the same on every connection ("" = not read)
+        public string Model = "";
+    }
+
     public class ThermalInfo
     {
         public double Skin = double.NaN;
@@ -69,6 +80,74 @@ namespace RedCastPlay
             for (int i = 0; i < CoolKeys.Length; i++)
                 if (CoolKeys[i] == key && CoolTables[i] == table) return i;
             return -1;
+        }
+
+        // Three extra marked answers read together with CoolKeys: the nubia cast app ("rc0" alone = asked and not installed), the maker
+        // and the phone's own serial number.
+        public const string KindQuery = "echo @5@$(pm list packages cn.nubia.touping 2>/dev/null; echo rc$?); echo @6@$(getprop ro.product.manufacturer); echo @7@$(getprop ro.serialno); ";
+        public const string IdCommand = "shell getprop ro.serialno";
+
+        // Other only when the phone clearly answered "no" to everything: fan key "null", cast app not installed, a maker that is not nubia.
+        public static PhoneKind Classify(string fanValue, string castApp, string maker)
+        {
+            string cast = (castApp ?? "").Trim(), m = (maker ?? "").Trim().ToLowerInvariant();
+            if (Has(fanValue) || cast.Contains("package:cn.nubia.touping")) return PhoneKind.RedMagic;
+            bool nubia = m.Contains("nubia") || m.Contains("zte") || m.Contains("redmagic");
+            if ((fanValue ?? "").Trim() == "null" && cast == "rc0" && m.Length > 0 && !nubia) return PhoneKind.Other;
+            return PhoneKind.Unknown;
+        }
+
+        // The RedCast server is built on RedMagic settings: every other phone gets scrcpy's own server.
+        public static bool UseRedCastServer(bool installed, PhoneKind kind)
+        {
+            return installed && kind != PhoneKind.Other;
+        }
+
+        // Pure parser of "adb devices -l": one entry per phone, headers and daemon messages are ignored.
+        static readonly Regex DeviceLine = new Regex(@"^(\S+(?: \(\d+\)\S*)?)\s+(device|offline|unauthorized|authorizing|connecting|recovery|sideload|no permissions)\b(.*)$", RegexOptions.CultureInvariant);
+        public static List<PhoneEntry> ParseDevices(string text)
+        {
+            List<PhoneEntry> list = new List<PhoneEntry>();
+            foreach (string raw in (text ?? "").Split('\n'))
+            {
+                Match m = DeviceLine.Match(raw.Trim());
+                if (!m.Success) continue;
+                PhoneEntry e = new PhoneEntry();
+                e.Serial = m.Groups[1].Value; e.State = m.Groups[2].Value;
+                Match model = Regex.Match(m.Groups[3].Value, @"\bmodel:(\S+)");
+                if (model.Success) e.Model = model.Groups[1].Value.Replace('_', ' ');
+                list.Add(e);
+            }
+            return list;
+        }
+
+        // One connection per phone: a phone on cable and Wi-Fi at once is listed twice by adb. The cable wins (its name is the phone's own serial).
+        public static List<PhoneEntry> OnePerPhone(List<PhoneEntry> list)
+        {
+            List<PhoneEntry> result = new List<PhoneEntry>();
+            foreach (PhoneEntry e in list)
+            {
+                int i = e.Id.Length == 0 ? -1 : result.FindIndex(delegate(PhoneEntry x) { return x.Id == e.Id; });
+                if (i < 0) result.Add(e);
+                else if (e.Serial == e.Id) result[i] = e;
+            }
+            return result;
+        }
+
+        public static bool IsSafeSerial(string s)
+        {
+            return s != null && Regex.IsMatch(s, "^[A-Za-z0-9._:-]{1,128}$");
+        }
+
+        // The phone restore.txt belongs to, null for a file from before the serial was saved.
+        public static string RestoreSerial(string text)
+        {
+            foreach (string raw in (text ?? "").Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.StartsWith("serial=", StringComparison.Ordinal) && IsSafeSerial(line.Substring(7))) return line.Substring(7);
+            }
+            return null;
         }
 
         // Pure parser of "scrcpy --list-apps": ` - Label   com.pkg` (user app) or ` * Label   com.pkg` (system app).
@@ -322,6 +401,21 @@ namespace RedCastPlay
         {
             if (key == CoolKeys[0] || key == CoolKeys[2]) return RestoreValue(remembered);
             return (remembered ?? "").Trim();
+        }
+
+        // A RedMagic fault seen after cast and game sessions: the phone leaves its overlay layer group hidden, so the power
+        // menu and the Game Cube open invisibly and the phone seems frozen. The group's line in "dumpsys SurfaceFlinger"
+        // then says isHiddenByPolicy = true. A phone without that layer (any other brand) is never reported as hidden.
+        public const string OverlayLayer = "OneHanded:26:31";
+
+        public static bool OverlaysHidden(string surfaceFlingerDump)
+        {
+            string o = surfaceFlingerDump ?? "";
+            int i = o.IndexOf(OverlayLayer, StringComparison.Ordinal);
+            if (i < 0) return false;
+            int e = o.IndexOf('\n', i);
+            string line = e > i ? o.Substring(i, e - i) : o.Substring(i);
+            return line.IndexOf("isHiddenByPolicy = true", StringComparison.Ordinal) >= 0;
         }
 
         // restore.txt: key=value lines, only for keys the panel changed (null entries are skipped).
