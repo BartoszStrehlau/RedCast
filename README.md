@@ -94,6 +94,44 @@ What differs from Windows:
   Left Alt is a playing key in many games, and scrcpy's default Left Alt+Q quits it mid-game. Tap the Windows key on
   its own to free the mouse. To choose another key, put your own `--shortcut-mod=...` into *Extra scrcpy options*.
 - RedCast Play keeps its settings in `~/.config/RedCastPlay`.
+- RedCast Play (Linux) has a tick **Only the game's sound on this PC** in the *RedCast server* group: notifications
+  and other apps keep playing on the phone, only the game started from the panel is heard on the PC. It needs a
+  RedCast server built from this version of `server/`. The panel finds the game's id on the phone at *Start* (the
+  first time for a game it reads the app list, a few seconds). So far: the panel part passes its self-test checks, and
+  a server built with the change was accepted by the test phone with a rule for one app (checked with scrcpy alone).
+  **Not yet run through the panel, and not yet listened to in a game.** The Windows RedCast Play does not have the tick.
+- RedCast Play (Linux) starts scrcpy with `--disable-screensaver`: playing with a controller is no keyboard or mouse
+  activity for the PC, and the desktop locked its screen in the middle of a game. Builds and passes the self-test
+  checks; **not yet seen holding the lock off in a real session**.
+- RedCast Play (Linux) has a **Phone over Wi-Fi...** button: it switches a plugged-in phone to Wi-Fi (`adb tcpip`, then
+  `adb connect`), connects again to the last address, or pairs with the phone's six-digit code. It builds and passes
+  its self-test checks but has **not been run against a phone yet**. The Windows RedCast Play does not have this.
+- RedCast Play (Linux) has a tick **Play on the phone's own screen**. It shows the phone's own screen instead of a
+  separate game screen, so *Stop* leaves the game exactly as it is and you can keep playing on the phone. Reason:
+  with a separate screen, *Keep the game open on the phone after Stop* moves the game to the phone's screen, and
+  Warframe quits and starts again when it is moved (Android rebuilds its window because the two screens differ in
+  colour mode). The picture then has the phone's shape and the resolution setting is not used. Tried so far only
+  with scrcpy alone and without a picture: the Warframe process stayed the same through start and stop. Not played yet.
+- `./RedCastPlay.sh --app "Game name" --start` starts that game straight away with the saved settings and closes the
+  panel when the game ends. This is meant for one launcher entry per game, for example a non-Steam game in Steam,
+  So far only tried without a phone (it reports "no phone").
+- RedCast Play (Linux) can be used with a game controller: the d-pad or the left stick moves the focus, Cross / A
+  presses, Circle / B goes back, and a held direction repeats. On a drop-down or a number, left / right change the
+  value. The controller is ignored while a game from the panel runs and while another program is in front, with one
+  exception: **holding Create + Options (View + Menu on an Xbox pad) for two seconds is Stop**, without the question.
+  With the RedCast server this also works on a controller connected to the phone (the server sees the hold and tells
+  the panel). Not tried with a real press yet. Cross / A
+  on a text box opens Steam's on-screen keyboard when Steam is running (Circle / B closes it); without Steam, text
+  boxes need a keyboard. Tried with a DualSense over Bluetooth on the main panel (moving, drop-downs, ticks); the
+  small windows (*Pick the game*, *Which phone?*, *Phone over Wi-Fi*), the left stick and typing with Steam's
+  keyboard were not tried (the keyboard was only seen to open when asked for).
+  The Windows RedCast Play does not have this.
+- RedCast Play (Linux): when no phone is on the cable, the panel looks for phones that have *Wireless debugging*
+  switched on in the same network (`adb mdns services`) and, on *Start* / *Pick*, also for the Wi-Fi address used last
+  time. One phone is connected by itself, with several it asks which one. The **Phone over Wi-Fi...** window lists
+  the same phones at the top, one *Connect* button each. A phone that was never paired with the PC still needs
+  step 3 of that window once. It builds and passes its self-test checks but has **not been
+  run against a phone yet**. The Windows RedCast Play does not have this.
 - RedCast Play (Linux) has a **Fix invisible phone menus** button, the same fix as the viewer's *Phone > Fix stuck
   power menu / invisible Game Cube*: it restarts the phone's system UI. When a game stops, the panel checks for that
   phone fault by itself and offers the fix. RedMagic phones only; on other phones it does nothing. The Windows

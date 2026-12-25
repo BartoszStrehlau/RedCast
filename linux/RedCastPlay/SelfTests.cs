@@ -35,8 +35,11 @@ namespace RedCastPlay
             // scrcpy arguments
             PlayOptions o = new PlayOptions(); o.AppName = "Genshin";
             string a = Logic.BuildScrcpyArgs(o);
-            check(a == "--new-display=1920x1200 \"--start-app=?Genshin\" --mouse-bind=++++:bhsn --mouse=uhid --keyboard=uhid --fullscreen --gamepad=uhid --video-bit-rate=8M --no-vd-destroy-content --shortcut-mod=lsuper", "default args: " + a);
+            check(a == "--new-display=1920x1200 \"--start-app=?Genshin\" --mouse-bind=++++:bhsn --mouse=uhid --keyboard=uhid --fullscreen --gamepad=uhid --video-bit-rate=8M --no-vd-destroy-content --shortcut-mod=lsuper --disable-screensaver", "default args: " + a);
             check(CountOf(a, "--mouse=uhid") == 1, "mouse_lock on: --mouse=uhid once");
+            o.OwnScreen = true; a = Logic.BuildScrcpyArgs(o);
+            check(a == "\"--start-app=?Genshin\" --mouse-bind=++++:bhsn --mouse=uhid --keyboard=uhid --fullscreen --gamepad=uhid --video-bit-rate=8M --shortcut-mod=lsuper --disable-screensaver", "own screen: no separate screen, nothing to keep: " + a);
+            o.OwnScreen = false;
             o.MouseLock = false; a = Logic.BuildScrcpyArgs(o);
             check(a.IndexOf("--mouse=") < 0 && a.Contains("--mouse-bind=++++:bhsn"), "mouse_lock off: no --mouse=");
             o.MouseLock = true; o.Extra = "--mouse=sdk"; a = Logic.BuildScrcpyArgs(o);
@@ -66,7 +69,7 @@ namespace RedCastPlay
             check(Logic.TextToOptions("").Vsync && Logic.TextToOptions("vsync=maybe\n").Vsync && Logic.TextToOptions("vsync=\n").Vsync
                 && !Logic.TextToOptions("vsync=0\n").Vsync, "vsync default on, garbled = default");
             o.KeepGame = false; a = Logic.BuildScrcpyArgs(o);
-            check(a.IndexOf("--no-vd-destroy-content") < 0 && a.EndsWith("--video-bit-rate=8M --shortcut-mod=lsuper"), "keep game off: no flag");
+            check(a.IndexOf("--no-vd-destroy-content") < 0 && a.EndsWith("--video-bit-rate=8M --shortcut-mod=lsuper --disable-screensaver"), "keep game off: no flag");
             o.KeepGame = true;
             o.Fullscreen = false; a = Logic.BuildScrcpyArgs(o);
             check(a.IndexOf("--fullscreen") < 0, "fullscreen off");
@@ -165,6 +168,17 @@ namespace RedCastPlay
             check(one.Count == 3 && one[0].Serial == "TEST123" && one[1] == noId && one[2] == noId2, "one entry per phone, the cable wins, unknown phones stay");
             check(Logic.OnePerPhone(new List<PhoneEntry> { wifi[0], wifi[1] }).Count == 1, "one phone, two Wi-Fi connections");
             check(Logic.ParseDevices(null).Count == 0 && Logic.ParseDevices("error: adb timed out after 15 s").Count == 0, "no devices");
+
+            // phone over Wi-Fi (made-up addresses)
+            check(Logic.IsSafeEndpoint("192.168.1.5:5555") && Logic.IsSafeEndpoint("10.0.0.2:37123") && !Logic.IsSafeEndpoint("192.168.1.5") && !Logic.IsSafeEndpoint("192.168.1.256:5555")
+                && !Logic.IsSafeEndpoint("192.168.1.5:0") && !Logic.IsSafeEndpoint("192.168.1.5:70000") && !Logic.IsSafeEndpoint("host:5555") && !Logic.IsSafeEndpoint("192.168.1.5:5555; reboot")
+                && !Logic.IsSafeEndpoint(" 192.168.1.5:5555") && !Logic.IsSafeEndpoint(null), "Wi-Fi address check");
+            check(Logic.IsPairCode("012345") && !Logic.IsPairCode("12345") && !Logic.IsPairCode("1234567") && !Logic.IsPairCode("12a456") && !Logic.IsPairCode(null), "pairing code check");
+            check(Logic.ParseWlanAddress("31: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP group default qlen 3000\n    inet 192.168.1.5/24 brd 192.168.1.255 scope global wlan0\n       valid_lft forever preferred_lft forever\n") == "192.168.1.5", "phone Wi-Fi address");
+            check(Logic.ParseWlanAddress("") == null && Logic.ParseWlanAddress(null) == null && Logic.ParseWlanAddress("Device \"wlan0\" does not exist.") == null && Logic.ParseWlanAddress("inet 999.1.1.1/24") == null, "no Wi-Fi address");
+            check(Logic.ConnectSucceeded("connected to 192.168.1.5:5555\n") && Logic.ConnectSucceeded("already connected to 192.168.1.5:5555") && !Logic.ConnectSucceeded("failed to connect to '192.168.1.5:5555': Connection refused")
+                && !Logic.ConnectSucceeded("error: adb timed out after 15 s") && !Logic.ConnectSucceeded(""), "adb connect result");
+            check(Logic.PairSucceeded("Successfully paired to 192.168.1.5:37123 [guid=adb-TEST123-AbCdEf]") && !Logic.PairSucceeded("Failed: Wrong password or connection was dropped.") && !Logic.PairSucceeded(null), "adb pair result");
 
             // marked output
             string[] m = Logic.ParseMarked("@0@1\r\n@1@null\r\n@3@fast\r\njunk\n", 4);
@@ -363,10 +377,93 @@ namespace RedCastPlay
 
             // Linux: scrcpy's shortcut key is moved off Left Alt / Windows key (Left Alt + Q quit the picture mid-game)
             PlayOptions so = new PlayOptions(); so.AppName = "Genshin";
-            check(CountOf(Logic.BuildScrcpyArgs(so), "--shortcut-mod=lsuper") == 1, "shortcut key defaults to the Windows key");
+            check(CountOf(Logic.BuildScrcpyArgs(so), "--shortcut-mod=lsuper --disable-screensaver") == 1, "shortcut key defaults to the Windows key");
             so.Extra = "--shortcut-mod=lalt";
             check(CountOf(Logic.BuildScrcpyArgs(so), "--shortcut-mod") == 1 && Logic.BuildScrcpyArgs(so).IndexOf("--shortcut-mod=lalt") > 0,
                 "an explicit --shortcut-mod in the extra options wins");
+
+            // Linux: phones found over Wi-Fi when nothing is on the cable
+            List<PhoneEntry> md = Logic.ParseMdnsServices("List of discovered mdns services\n"
+                + "adb-ABC123-xYz9\t_adb-tls-connect._tcp\t192.168.1.5:41234\n"
+                + "adb-ABC123-xYz9\t_adb-tls-pairing._tcp\t192.168.1.5:37123\r\n"
+                + "adb-DEF456-q\t_adb-tls-connect._tcp.\t192.168.1.6:40001\n"
+                + "adb-DEF456-q\t_adb-tls-connect._tcp.\t192.168.1.6:40001\n"
+                + "evil;name\t_adb-tls-connect._tcp\t192.168.1.7:40002\n"
+                + "adb-X\t_adb-tls-connect._tcp\t192.168.1.999:5\n"
+                + "adb-Y\t_adb-tls-connect._tcp\t192.168.1.8:1;reboot\n");
+            check(md.Count == 3 && md[0].Serial == "192.168.1.5:41234" && md[0].Model == "adb-ABC123-xYz9" && md[1].Serial == "192.168.1.6:40001"
+                && md[2].Serial == "192.168.1.7:40002" && md[2].Model == "phone", "mdns list: connect lines only, once each, bad addresses dropped (" + md.Count + ")");
+            check(Logic.ParseMdnsServices(null).Count == 0 && Logic.ParseMdnsServices("List of discovered mdns services\n").Count == 0, "mdns list: empty");
+            check(Logic.EndpointHost("192.168.1.5:5555") == "192.168.1.5" && Logic.EndpointHost("nonsense") == "" && Logic.EndpointHost(null) == "", "endpoint host");
+
+            // Linux: a game controller drives the panel itself
+            byte[] rec = new byte[48];
+            rec[24 + 16] = 1; rec[24 + 18] = 0x30; rec[24 + 19] = 0x01; rec[24 + 20] = 1;                    // second record: key 0x130 down
+            rec[16] = 3; rec[18] = 0x11; rec[20] = 0xFF; rec[21] = 0xFF; rec[22] = 0xFF; rec[23] = 0xFF;      // first record: hat Y = -1
+            int padT, padC, padV;
+            check(Logic.ParsePadRecord(rec, 0, out padT, out padC, out padV) && padT == Logic.PadEvAbs && padC == Logic.PadHatY && padV == -1, "pad record: hat up");
+            check(Logic.ParsePadRecord(rec, 24, out padT, out padC, out padV) && padT == Logic.PadEvKey && padC == Logic.PadBtnSouth && padV == 1, "pad record: bottom button down");
+            check(!Logic.ParsePadRecord(rec, 25, out padT, out padC, out padV) && !Logic.ParsePadRecord(null, 0, out padT, out padC, out padV), "pad record: too short");
+            check(Logic.IsGamepadKeyBits("7fdb000000000000 0 0 0 0") && Logic.IsGamepadKeyBits("7cdb000000000000 0 0 0 0\n"), "pad: a controller's key list");
+            check(!Logic.IsGamepadKeyBits("2420 10000 0 0 0 0") && !Logic.IsGamepadKeyBits("0") && !Logic.IsGamepadKeyBits("") && !Logic.IsGamepadKeyBits(null)
+                && !Logic.IsGamepadKeyBits("zz 0 0 0 0") && !Logic.IsGamepadKeyBits("402000000 3803078f800d001 feffffdfffefffff fffffffffffffffe"), "pad: touchpad, sensors, keyboard, junk are not controllers");
+            check(Logic.IsSteamVirtualPad("28de\n") && Logic.IsSteamVirtualPad("28DE") && !Logic.IsSteamVirtualPad("054c") && !Logic.IsSteamVirtualPad(null), "pad: Steam's copy is skipped");
+            check(Logic.NormalizePadAxis(0, 0, 255) == -1 && Logic.NormalizePadAxis(255, 0, 255) == 1 && Math.Abs(Logic.NormalizePadAxis(128, 0, 255)) < 0.01
+                && Logic.NormalizePadAxis(-32768, -32768, 32767) == -1 && Logic.NormalizePadAxis(5, 3, 3) == 0, "pad: stick range");
+            check(Logic.PadDirection(0, -1, 1, 1, Logic.PadNone) == Logic.PadUp && Logic.PadDirection(1, 0, 0, 0, Logic.PadNone) == Logic.PadRight, "pad: d-pad wins over the stick");
+            check(Logic.PadDirection(0, 0, 0.1, 0.2, Logic.PadDown) == Logic.PadNone && Logic.PadDirection(0, 0, 0, 0.9, Logic.PadNone) == Logic.PadDown
+                && Logic.PadDirection(0, 0, -0.8, 0.1, Logic.PadNone) == Logic.PadLeft, "pad: stick rest and full push");
+            check(Logic.PadDirection(0, 0, 0, 0.5, Logic.PadNone) == Logic.PadNone && Logic.PadDirection(0, 0, 0, 0.5, Logic.PadDown) == Logic.PadDown
+                && Logic.PadDirection(0, 0, 0, 0.5, Logic.PadUp) == Logic.PadNone, "pad: a half-pushed stick starts nothing, keeps what was held");
+            check(Logic.PadKeyFor(Logic.PadDown, Logic.PadOnOther) == Logic.PadKeyNext && Logic.PadKeyFor(Logic.PadUp, Logic.PadOnOther) == Logic.PadKeyPrevious
+                && Logic.PadKeyFor(Logic.PadRight, Logic.PadOnOther) == Logic.PadKeyNext && Logic.PadKeyFor(Logic.PadLeft, Logic.PadOnOther) == Logic.PadKeyPrevious, "pad: directions move the focus");
+            check(Logic.PadKeyFor(Logic.PadActivate, Logic.PadOnList) == Logic.PadKeyEnter && Logic.PadKeyFor(Logic.PadBack, Logic.PadOnOther) == Logic.PadKeyEscape
+                && Logic.PadKeyFor(Logic.PadNone, Logic.PadOnOther) == Logic.PadKeyNone && Logic.PadKeyFor(99, Logic.PadOnOther) == Logic.PadKeyNone, "pad: press, back, nothing");
+            check(Logic.PadKeyFor(Logic.PadDown, Logic.PadOnList) == Logic.PadKeyDown && Logic.PadKeyFor(Logic.PadRight, Logic.PadOnList) == Logic.PadKeyNext
+                && Logic.PadKeyFor(Logic.PadUp, Logic.PadOnComboOpen) == Logic.PadKeyUp && Logic.PadKeyFor(Logic.PadLeft, Logic.PadOnComboOpen) == Logic.PadKeyNone, "pad: lists and open drop-downs");
+            check(Logic.PadKeyFor(Logic.PadDown, Logic.PadOnComboClosed) == Logic.PadKeyNext && Logic.PadKeyFor(Logic.PadRight, Logic.PadOnComboClosed) == Logic.PadKeyDown
+                && Logic.PadKeyFor(Logic.PadRight, Logic.PadOnSpinner) == Logic.PadKeyUp && Logic.PadKeyFor(Logic.PadLeft, Logic.PadOnSpinner) == Logic.PadKeyDown, "pad: left / right change a choice or a number");
+
+            // Only the game's sound (RedCast server)
+            PlayOptions ga = new PlayOptions(); ga.AppName = "Genshin";
+            check(Logic.BuildScrcpyArgs(ga).IndexOf("--audio-source") < 0, "game sound: no uid, sound as before");
+            ga.AudioUid = 10234;
+            check(CountOf(Logic.BuildScrcpyArgs(ga), "--audio-source=playback") == 1 && Logic.BuildScrcpyArgs(ga).IndexOf("--audio-dup") < 0, "game sound: playback capture, not doubled on the phone");
+            ga.Extra = "--no-audio";
+            check(Logic.BuildScrcpyArgs(ga).IndexOf("--audio-source") < 0, "game sound: --no-audio in the extra options wins");
+            ga.Extra = "--audio-source=mic";
+            check(CountOf(Logic.BuildScrcpyArgs(ga), "--audio-source") == 1 && Logic.BuildScrcpyArgs(ga).IndexOf("--audio-source=mic") > 0, "game sound: an own --audio-source wins");
+            ga.Extra = ""; ga.AudioUid = 1000;
+            check(Logic.BuildScrcpyArgs(ga).IndexOf("--audio-source") < 0, "game sound: a system uid is refused");
+            check(Logic.IsAppUid(10000) && Logic.IsAppUid(19999) && Logic.IsAppUid(1010234) && !Logic.IsAppUid(0) && !Logic.IsAppUid(1000) && !Logic.IsAppUid(2000)
+                && !Logic.IsAppUid(9999) && !Logic.IsAppUid(20000) && !Logic.IsAppUid(-1) && !Logic.IsAppUid(99910000 + 100000 * 999), "app uid range");
+            string confA = Logic.BuildServerConf(false, false, false, "NONE", "NONE", false, false, true, 0, false, "", 10234);
+            string confB = Logic.BuildServerConf(false, false, false, "NONE", "NONE", false, false, true, 0, false, "");
+            check(confA.EndsWith("audio_uid=10234\n") && confB.IndexOf("audio_uid") < 0 && confA.StartsWith(confB)
+                && Logic.BuildServerConf(false, false, false, "NONE", "NONE", false, false, true, 0, false, "", 1000).IndexOf("audio_uid") < 0
+                && Logic.BuildConfCommand(confA) != null, "server options: audio_uid only for an app uid, absent = off");
+            List<AppEntry> ga1 = Logic.ParseAppList(" - Warframe   com.digitalextremes.warframemobile\n - Warframe Companion   com.digitalextremes.companion\n - Hades II   com.example.hades2\n - Twin   a.b\n - twin   c.d\n");
+            check(Logic.FindPackage(ga1, "warframe") == "com.digitalextremes.warframemobile" && Logic.FindPackage(ga1, " Hades ") == "com.example.hades2"
+                && Logic.FindPackage(ga1, "War") == null && Logic.FindPackage(ga1, "Twin") == null && Logic.FindPackage(ga1, "Nope") == null
+                && Logic.FindPackage(ga1, "") == null && Logic.FindPackage(null, "x") == null, "game package: exact name, else the only one beginning with it");
+            check(Logic.IsSafePackage("com.example.game_2") && !Logic.IsSafePackage("com.example;rm") && !Logic.IsSafePackage("nodots") && !Logic.IsSafePackage(null)
+                && Logic.PackageUidCommand("com.a.b") == "shell cmd package list packages -U com.a.b" && Logic.PackageUidCommand("a b") == null, "package name check");
+            check(Logic.ParsePackageUid("package:com.a.bc uid:10300\npackage:com.a.b uid:10234\r\n", "com.a.b") == 10234
+                && Logic.ParsePackageUid("package:com.a.b uid:10234,1010234\n", "com.a.b") == 10234
+                && Logic.ParsePackageUid("package:com.a.b uid:1000\n", "com.a.b") == -1 && Logic.ParsePackageUid("", "com.a.b") == -1
+                && Logic.ParsePackageUid("package:com.a.bc uid:10300\n", "com.a.b") == -1 && Logic.ParsePackageUid(null, "com.a.b") == -1, "package uid line");
+            check(Logic.ExtraHasAudio("--audio-dup") && Logic.ExtraHasAudio("--audio-source=output") && !Logic.ExtraHasAudio("--audio-codec=opus") && !Logic.ExtraHasAudio(null), "extra options that choose the sound");
+            PlayOptions gs = new PlayOptions(); gs.GameAudio = true; gs.AudioUid = 10234;
+            check(Logic.TextToOptions(Logic.OptionsToText(gs)).GameAudio && Logic.TextToOptions(Logic.OptionsToText(gs)).AudioUid == -1 && !Logic.TextToOptions("").GameAudio, "game sound setting is saved, the uid is not");
+
+            check(Logic.IsStopRequest("[server] INFO: [redcast] stop requested: Create + Options held on a controller") && !Logic.IsStopRequest("[server] INFO: [redcast] stop hold: watching the controller on /dev/input/event10")
+                && !Logic.IsStopRequest(null) && !Logic.IsStopRequest(""), "stop request line from the phone side");
+
+            // Linux: the PC's screen lock is held off while the game runs
+            PlayOptions ss = new PlayOptions(); ss.AppName = "Genshin";
+            check(CountOf(Logic.BuildScrcpyArgs(ss), "--disable-screensaver") == 1, "screen lock held off by default");
+            ss.Extra = "--disable-screensaver";
+            check(CountOf(Logic.BuildScrcpyArgs(ss), "--disable-screensaver") == 1, "--disable-screensaver in the extra options is not doubled");
 
             if (fails > 0) Console.WriteLine("SelfTest: " + fails + " of " + checks + " checks failed");
             return fails;

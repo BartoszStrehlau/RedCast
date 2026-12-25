@@ -23,11 +23,14 @@ namespace RedCastPlay
         public bool KeyboardUhid = true;   // scrcpy gets its own virtual (uhid) keyboard tied to the game screen
         public bool Vsync = true;       // scrcpy child gets SDL_RENDER_VSYNC=1 (picture synced to the monitor)
         public bool KeepGame = true;   // scrcpy keeps the game running on the phone after the stream stops
+        public bool OwnScreen = false; // show the phone's own screen instead of a separate game screen: Stop never moves or closes the game
         public bool FanMax = true;      // preference: fan mode "maximum" while a game runs
         public bool FanLocked = true;   // RedCast server: keep the fan running while the phone is locked
         public bool PhonePads = true;   // RedCast server: controllers connected to the phone play the game
         public bool ChargeBypass = false;   // preference: power the phone directly (global charge_separation_switch) while a game runs
         public bool Vpad = false;           // RedCast server: the shoulder triggers feed a virtual gamepad on the game screen
+        public bool GameAudio = false;      // RedCast server: only the game's sound comes to the PC, other phone sounds stay on the phone
+        public int AudioUid = -1;           // the game's uid on the phone, found at Start when GameAudio is on (-1 = not found; never saved)
         public string TrigLeft = "LT";      // RedCast server: what the left trigger does (one of Logic.Triggers)
         public string TrigRight = "RT";     // RedCast server: what the right trigger does (one of Logic.Triggers)
         public bool Perf = true;            // RedCast server: apply the phone's performance mode to the game
@@ -134,6 +137,70 @@ namespace RedCastPlay
             return result;
         }
 
+        // ---- phone over Wi-Fi: every value is checked before it goes on an adb command line ----
+        public const string WlanAddressCommand = "shell ip -f inet addr show wlan0";
+        public const int TcpipPort = 5555;
+
+        // "192.168.1.5:5555": an IPv4 address and a port, nothing else.
+        public static bool IsSafeEndpoint(string s)
+        {
+            Match m = Regex.Match(s ?? "", @"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$", RegexOptions.CultureInvariant);
+            if (!m.Success) return false;
+            for (int i = 1; i <= 4; i++) if (int.Parse(m.Groups[i].Value, CultureInfo.InvariantCulture) > 255) return false;
+            int port = int.Parse(m.Groups[5].Value, CultureInfo.InvariantCulture);
+            return port >= 1 && port <= 65535;
+        }
+
+        // The six digits the phone shows under "Pair device with pairing code".
+        public static bool IsPairCode(string s)
+        {
+            return Regex.IsMatch(s ?? "", "^[0-9]{6}$", RegexOptions.CultureInvariant);
+        }
+
+        // The phone's own Wi-Fi address from "ip -f inet addr show wlan0", null when it is not on Wi-Fi.
+        public static string ParseWlanAddress(string output)
+        {
+            Match m = Regex.Match(output ?? "", @"\binet (\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/", RegexOptions.CultureInvariant);
+            if (!m.Success) return null;
+            return IsSafeEndpoint(m.Groups[1].Value + ":1") ? m.Groups[1].Value : null;
+        }
+
+        // "adb mdns services": the phones on this network that have Wireless debugging switched on. Only the line a PC
+        // connects to counts (the pairing line is another port). Serial = address:port, Model = the name the phone announces.
+        public static List<PhoneEntry> ParseMdnsServices(string output)
+        {
+            List<PhoneEntry> list = new List<PhoneEntry>();
+            foreach (string raw in (output ?? "").Split('\n'))
+            {
+                string[] parts = raw.Trim().Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length != 3 || !parts[1].StartsWith("_adb-tls-connect", StringComparison.Ordinal) || !IsSafeEndpoint(parts[2])) continue;
+                if (list.Exists(delegate(PhoneEntry x) { return x.Serial == parts[2]; })) continue;
+                PhoneEntry e = new PhoneEntry();
+                e.Serial = parts[2]; e.State = "wifi";
+                e.Model = Regex.IsMatch(parts[0], "^[A-Za-z0-9._-]{1,64}$", RegexOptions.CultureInvariant) ? parts[0] : "phone";
+                list.Add(e);
+            }
+            return list;
+        }
+
+        // The address without its port, "" when it is not an address:port.
+        public static string EndpointHost(string endpoint)
+        {
+            return IsSafeEndpoint(endpoint) ? endpoint.Substring(0, endpoint.IndexOf(':')) : "";
+        }
+
+        // adb prints "connected to ..." or "already connected to ..." and still exits with 0 on a failure, so the text decides.
+        public static bool ConnectSucceeded(string output)
+        {
+            string o = (output ?? "").Trim();
+            return o.StartsWith("connected to ", StringComparison.Ordinal) || o.StartsWith("already connected to ", StringComparison.Ordinal);
+        }
+
+        public static bool PairSucceeded(string output)
+        {
+            return (output ?? "").IndexOf("Successfully paired", StringComparison.Ordinal) >= 0;
+        }
+
         public static bool IsSafeSerial(string s)
         {
             return s != null && Regex.IsMatch(s, "^[A-Za-z0-9._:-]{1,128}$");
@@ -199,6 +266,61 @@ namespace RedCastPlay
         }
 
         // True when the Extra options already choose the keyboard mode (--keyboard or --keyboard=...); then they win.
+        // True when the Extra options choose the sound themselves: "only the game's sound" then stays out of the way.
+        public static bool ExtraHasAudio(string extra)
+        {
+            foreach (string tok in (extra ?? "").Split(new char[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                if (tok == "--no-audio" || tok == "--audio-dup" || tok == "--audio-source" || tok.StartsWith("--audio-source=", StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        // ---- "only the game's sound": finding the game's uid on the phone ----
+
+        // An installed app's uid on Android: 10000 to 19999, per user (user * 100000 + id). Never a system uid.
+        public static bool IsAppUid(int uid)
+        {
+            if (uid < 0 || uid / 100000 > 999) return false;
+            int app = uid % 100000;
+            return app >= 10000 && app <= 19999;
+        }
+
+        public static bool IsSafePackage(string s)
+        {
+            return Regex.IsMatch(s ?? "", @"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$", RegexOptions.CultureInvariant) && s.Length <= 200;
+        }
+
+        // The package of the game called "name" in the app list: the app with exactly that name (upper / lower case ignored),
+        // otherwise the only app whose name begins with it (how scrcpy's --start-app=?name finds it). null = none, or not clear.
+        public static string FindPackage(List<AppEntry> apps, string name)
+        {
+            string n = (name ?? "").Trim();
+            if (apps == null || n.Length == 0) return null;
+            List<AppEntry> exact = apps.FindAll(delegate(AppEntry e) { return string.Equals(e.Label.Trim(), n, StringComparison.OrdinalIgnoreCase); });
+            if (exact.Count == 1) return IsSafePackage(exact[0].Package) ? exact[0].Package : null;
+            if (exact.Count > 1) return null;
+            List<AppEntry> begins = apps.FindAll(delegate(AppEntry e) { return e.Label.Trim().StartsWith(n, StringComparison.OrdinalIgnoreCase); });
+            return begins.Count == 1 && IsSafePackage(begins[0].Package) ? begins[0].Package : null;
+        }
+
+        // adb argument string that asks the phone for one package's uid. null for a package name that is not plain.
+        public static string PackageUidCommand(string package)
+        {
+            return IsSafePackage(package) ? "shell cmd package list packages -U " + package : null;
+        }
+
+        // The uid from "package:com.example.game uid:10234" lines: the line of exactly this package. -1 = not there.
+        public static int ParsePackageUid(string output, string package)
+        {
+            foreach (string raw in (output ?? "").Split('\n'))
+            {
+                Match m = Regex.Match(raw.Trim(), @"^package:(\S+)\s+uid:(\d{1,9})(?:,\d+)*$", RegexOptions.CultureInvariant);
+                if (!m.Success || m.Groups[1].Value != package) continue;
+                int uid = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+                return IsAppUid(uid) ? uid : -1;
+            }
+            return -1;
+        }
+
         public static bool ExtraHasKeyboard(string extra)
         {
             foreach (string tok in (extra ?? "").Split(new char[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
@@ -224,8 +346,9 @@ namespace RedCastPlay
             if (res == null || !Regex.IsMatch(res, "^[0-9]{3,4}x[0-9]{3,4}$")) res = Resolutions[0];
             int bitrate = o.BitrateMbit < 1 ? 1 : o.BitrateMbit;
             StringBuilder sb = new StringBuilder();
-            sb.Append("--new-display=").Append(res);
-            sb.Append(" \"--start-app=?").Append((o.AppName ?? "").Trim()).Append('"');
+            // Own screen: no separate game screen, so the game is never moved between screens (some games quit when moved).
+            if (!o.OwnScreen) sb.Append("--new-display=").Append(res).Append(' ');
+            sb.Append("\"--start-app=?").Append((o.AppName ?? "").Trim()).Append('"');
             sb.Append(" --mouse-bind=++++:bhsn");
             if (UseMouseUhid(o)) sb.Append(" --mouse=uhid");
             if (UseKeyboardUhid(o)) sb.Append(" --keyboard=uhid");
@@ -234,13 +357,17 @@ namespace RedCastPlay
             if (o.ScreenOff) sb.Append(" --turn-screen-off --stay-awake");
             if (o.MaxFps > 0) sb.Append(" --max-fps=").Append(o.MaxFps.ToString(CultureInfo.InvariantCulture));
             sb.Append(" --video-bit-rate=").Append(bitrate.ToString(CultureInfo.InvariantCulture)).Append('M');
-            if (o.KeepGame) sb.Append(" --no-vd-destroy-content");
+            if (o.KeepGame && !o.OwnScreen) sb.Append(" --no-vd-destroy-content");
             string extra = (o.Extra ?? "").Trim();
+            // Only the game's sound: the RedCast server narrows scrcpy's "playback" capture to the game (see audio_uid in the server options).
+            if (IsAppUid(o.AudioUid) && !ExtraHasAudio(extra)) sb.Append(" --audio-source=playback");
             // scrcpy's own shortcuts (MOD+q = quit, MOD+h = home, MOD+p = power...) default to Left Alt and the Windows key.
             // In a game those are playing keys: Left Alt + Q closed the picture mid-mission. Only the Windows key is kept
             // (many laptops have no Right Ctrl); tapping it alone frees the captured mouse.
             // An explicit --shortcut-mod in the extra options wins.
             if (extra.IndexOf("--shortcut-mod", StringComparison.Ordinal) < 0) sb.Append(" --shortcut-mod=lsuper");
+            // Playing with a controller is no keyboard or mouse activity for the PC, so its screen would lock mid-game.
+            if (extra.IndexOf("--disable-screensaver", StringComparison.Ordinal) < 0) sb.Append(" --disable-screensaver");
             if (extra.Length > 0) sb.Append(' ').Append(extra);
             return sb.ToString();
         }
@@ -333,6 +460,13 @@ namespace RedCastPlay
         public static string BuildServerConf(bool fanLocked, bool phonePads, bool vpad, string trigLeft, string trigRight,
             bool coolerOn, bool coolerPower, bool coolerSmart, int coolerLevel, bool perf, string perfMode)
         {
+            return BuildServerConf(fanLocked, phonePads, vpad, trigLeft, trigRight, coolerOn, coolerPower, coolerSmart, coolerLevel, perf, perfMode, -1);
+        }
+
+        // audioUid: the one app whose sound goes to the PC (-1 = all sound, the line is then left out).
+        public static string BuildServerConf(bool fanLocked, bool phonePads, bool vpad, string trigLeft, string trigRight,
+            bool coolerOn, bool coolerPower, bool coolerSmart, int coolerLevel, bool perf, string perfMode, int audioUid)
+        {
             string s = "# written by RedCast Play\n"
                 + "fan_when_locked=" + (fanLocked ? "1" : "0") + "\n"
                 + "phone_pads=" + (phonePads ? "1" : "0") + "\n"
@@ -350,6 +484,7 @@ namespace RedCastPlay
             }
             s += "perf=" + (perf ? "1" : "0") + "\n";
             if (perf) s += "perf_mode=" + SafePerfMode(perfMode) + "\n";
+            if (IsAppUid(audioUid)) s += "audio_uid=" + audioUid.ToString(CultureInfo.InvariantCulture) + "\n";
             return s;
         }
 
@@ -528,6 +663,7 @@ namespace RedCastPlay
             put("extra", o.Extra);
             put("auto_cooling", o.AutoCooling ? "1" : "0");
             put("keep_game", o.KeepGame ? "1" : "0");
+            put("own_screen", o.OwnScreen ? "1" : "0");
             put("mouse_lock", o.MouseLock ? "1" : "0");
             put("keyboard_uhid", o.KeyboardUhid ? "1" : "0");
             put("vsync", o.Vsync ? "1" : "0");
@@ -536,6 +672,7 @@ namespace RedCastPlay
             put("phone_pads", o.PhonePads ? "1" : "0");
             put("charge_bypass", o.ChargeBypass ? "1" : "0");
             put("vpad", o.Vpad ? "1" : "0");
+            put("game_audio", o.GameAudio ? "1" : "0");
             put("trig_left", SafeTrigger(o.TrigLeft));
             put("trig_right", SafeTrigger(o.TrigRight));
             put("perf", o.Perf ? "1" : "0");
@@ -568,6 +705,7 @@ namespace RedCastPlay
             if (d.TryGetValue("bitrate", out v) && int.TryParse(v.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out n) && n >= 1 && n <= 200) o.BitrateMbit = n;
             if (d.TryGetValue("extra", out v)) o.Extra = v.Trim();
             if (d.TryGetValue("auto_cooling", out v)) o.AutoCooling = v.Trim() == "1";
+            if (d.TryGetValue("own_screen", out v)) o.OwnScreen = v.Trim() == "1";
             if (d.TryGetValue("keep_game", out v)) o.KeepGame = v.Trim() != "0";   // safer default: anything but exactly 0 means ON
             if (d.TryGetValue("mouse_lock", out v) && (v.Trim() == "1" || v.Trim() == "0")) o.MouseLock = v.Trim() == "1";   // garbled = default (on)
             if (d.TryGetValue("keyboard_uhid", out v) && (v.Trim() == "1" || v.Trim() == "0")) o.KeyboardUhid = v.Trim() == "1";   // garbled = default (on)
@@ -577,6 +715,7 @@ namespace RedCastPlay
             if (d.TryGetValue("phone_pads", out v)) o.PhonePads = v.Trim() == "1";
             if (d.TryGetValue("charge_bypass", out v)) o.ChargeBypass = v.Trim() == "1";
             if (d.TryGetValue("vpad", out v)) o.Vpad = v.Trim() == "1";
+            if (d.TryGetValue("game_audio", out v)) o.GameAudio = v.Trim() == "1";
             // An unknown saved value (including NONE-by-sanitising of junk) keeps the default.
             if (d.TryGetValue("trig_left", out v) && Array.IndexOf(Triggers, v.Trim()) >= 0) o.TrigLeft = v.Trim();
             if (d.TryGetValue("trig_right", out v) && Array.IndexOf(Triggers, v.Trim()) >= 0) o.TrigRight = v.Trim();
@@ -589,6 +728,102 @@ namespace RedCastPlay
             if (d.TryGetValue("cooler_mode", out v) && (v.Trim() == "smart" || v.Trim() == "fixed")) o.CoolerMode = v.Trim();
             if (d.TryGetValue("cooler_level", out v) && int.TryParse(v.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out n) && n >= 0 && n <= CoolerMaxLevel) o.CoolerLevel = n;
             return o;
+        }
+    
+
+        // ---- Game controller for the panel itself (Linux): the pure parts. The reading is in Gamepad.cs. ----
+
+        public const int PadRecordSize = 24;      // one kernel input event on 64-bit Linux: 16 bytes of time, type, code, value
+        public const int PadEvKey = 1, PadEvAbs = 3;
+        public const int PadBtnSouth = 0x130, PadBtnEast = 0x131;      // Cross / A, Circle / B
+        public const int PadBtnSelect = 0x13a, PadBtnStart = 0x13b;    // Create / View, Options / Menu
+        public const int PadStopHoldMs = 2000;                         // both held this long = Stop
+        // The line the RedCast server prints when the same hold was made on a controller connected to the phone.
+        public const string PadStopMarker = "[redcast] stop requested";
+        public static bool IsStopRequest(string scrcpyLine)
+        {
+            return (scrcpyLine ?? "").IndexOf(PadStopMarker, StringComparison.Ordinal) >= 0;
+        }
+        public const int PadAbsX = 0, PadAbsY = 1, PadHatX = 0x10, PadHatY = 0x11;
+        public const int PadNone = 0, PadUp = 1, PadDown = 2, PadLeft = 3, PadRight = 4, PadActivate = 5, PadBack = 6;
+        // What a press turns into: move the focus, or a key for the control that has the focus.
+        public const int PadKeyNone = 0, PadKeyNext = 1, PadKeyPrevious = 2, PadKeyUp = 3, PadKeyDown = 4, PadKeyLeft = 5, PadKeyRight = 6, PadKeyEnter = 7, PadKeyEscape = 8;
+        // What has the focus.
+        public const int PadOnOther = 0, PadOnList = 1, PadOnComboClosed = 2, PadOnComboOpen = 3, PadOnSpinner = 4;
+
+        // Reads one event record. False when the buffer is too short.
+        public static bool ParsePadRecord(byte[] buf, int offset, out int type, out int code, out int value)
+        {
+            type = 0; code = 0; value = 0;
+            if (buf == null || offset < 0 || offset + PadRecordSize > buf.Length) return false;
+            type = buf[offset + 16] | (buf[offset + 17] << 8);
+            code = buf[offset + 18] | (buf[offset + 19] << 8);
+            value = buf[offset + 20] | (buf[offset + 21] << 8) | (buf[offset + 22] << 16) | (buf[offset + 23] << 24);
+            return true;
+        }
+
+        // True when the kernel's key list of a device ("capabilities/key": hex words, highest first) has the
+        // gamepad's bottom face button. Keyboards, touchpads and motion sensors do not have it.
+        public static bool IsGamepadKeyBits(string keyCaps)
+        {
+            if (string.IsNullOrWhiteSpace(keyCaps)) return false;
+            string[] words = keyCaps.Trim().Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            int word = PadBtnSouth / 64, bit = PadBtnSouth % 64;
+            int index = words.Length - 1 - word;
+            if (index < 0) return false;
+            ulong w;
+            if (!ulong.TryParse(words[index], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out w)) return false;
+            return ((w >> bit) & 1UL) == 1UL;
+        }
+
+        // Steam shows every controller a second time as a made-up "X-Box 360 pad" (maker id 28de, Valve).
+        // Reading that copy too would count every press twice.
+        public static bool IsSteamVirtualPad(string vendor)
+        {
+            return (vendor ?? "").Trim().ToLowerInvariant() == "28de";
+        }
+
+        // A stick position as -1 .. 1, from the range the controller reports. 0 when the range is unusable.
+        public static double NormalizePadAxis(int value, int min, int max)
+        {
+            if (max <= min) return 0;
+            double mid = (min + (double)max) / 2.0, half = (max - (double)min) / 2.0;
+            double r = (value - mid) / half;
+            return r < -1 ? -1 : (r > 1 ? 1 : r);
+        }
+
+        // The direction a controller points at: the d-pad wins, then the left stick. The stick has to be pushed
+        // far (0.65) to start a direction and eased well back (0.4) to end it, so a resting stick never moves the focus.
+        public static int PadDirection(int hatX, int hatY, double stickX, double stickY, int previous)
+        {
+            if (hatY < 0) return PadUp;
+            if (hatY > 0) return PadDown;
+            if (hatX < 0) return PadLeft;
+            if (hatX > 0) return PadRight;
+            double ax = Math.Abs(stickX), ay = Math.Abs(stickY);
+            double big = Math.Max(ax, ay);
+            if (big < 0.4) return PadNone;
+            int d = ay >= ax ? (stickY < 0 ? PadUp : PadDown) : (stickX < 0 ? PadLeft : PadRight);
+            if (big >= 0.65) return d;
+            return previous == d ? d : PadNone;     // between the two limits: keep what was held, start nothing new
+        }
+
+        // What a press does, given what has the focus.
+        public static int PadKeyFor(int press, int focus)
+        {
+            if (press == PadActivate) return PadKeyEnter;
+            if (press == PadBack) return PadKeyEscape;
+            if (press < PadUp || press > PadRight) return PadKeyNone;
+            bool up = press == PadUp, down = press == PadDown, left = press == PadLeft;
+            if (focus == PadOnComboOpen)                            // an open drop-down: up / down walk it, nothing else moves
+                return up ? PadKeyUp : (down ? PadKeyDown : PadKeyNone);
+            if (focus == PadOnList)                                 // up / down walk the list, left / right leave it
+                return up ? PadKeyUp : (down ? PadKeyDown : (left ? PadKeyPrevious : PadKeyNext));
+            if (focus == PadOnComboClosed)                          // left / right change the choice
+                return up ? PadKeyPrevious : (down ? PadKeyNext : (left ? PadKeyUp : PadKeyDown));
+            if (focus == PadOnSpinner)                              // left / right change the number
+                return up ? PadKeyPrevious : (down ? PadKeyNext : (left ? PadKeyDown : PadKeyUp));
+            return (up || left) ? PadKeyPrevious : PadKeyNext;
         }
     }
 }
